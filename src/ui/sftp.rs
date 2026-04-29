@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::window::SftpFileItem;
+use super::types::SftpFileItem;
 use crate::ssh::sftp::SftpEntry;
 
 /// Format a file size for display.
@@ -38,17 +38,17 @@ pub fn read_local_dir(path: &Path) -> Vec<SftpFileItem> {
         let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
 
         let item = SftpFileItem {
-            name: name.into(),
-            is_dir: is_dir,
+            name: name.clone(),
+            is_dir,
             size: if is_dir {
-                "".into()
+                String::new()
             } else {
-                format_size(size).into()
+                format_size(size)
             },
             icon: if is_dir {
-                "\u{1F4C1}".into()
+                "\u{1F4C1}".to_string()
             } else {
-                "\u{1F4C4}".into()
+                "\u{1F4C4}".to_string()
             },
         };
 
@@ -73,17 +73,17 @@ pub fn sftp_entries_to_items(entries: &[SftpEntry]) -> Vec<SftpFileItem> {
     entries
         .iter()
         .map(|e| SftpFileItem {
-            name: e.name.clone().into(),
+            name: e.name.clone(),
             is_dir: e.is_dir,
             size: if e.is_dir {
-                "".into()
+                String::new()
             } else {
-                format_size(e.size).into()
+                format_size(e.size)
             },
             icon: if e.is_dir {
-                "\u{1F4C1}".into()
+                "\u{1F4C1}".to_string()
             } else {
-                "\u{1F4C4}".into()
+                "\u{1F4C4}".to_string()
             },
         })
         .collect()

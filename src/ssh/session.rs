@@ -63,8 +63,30 @@ pub async fn establish_session(
     key_passphrase: Option<&Zeroizing<String>>,
     event_tx: async_channel::Sender<SshEvent>,
 ) -> Result<SessionConnection, AppError> {
+    // Load settings so the user's keepalive / timeout preferences flow
+    // through to every new SSH session (including SFTP which also calls
+    // this function). This picks up whatever is currently saved on disk.
+    let settings = crate::config::Settings::load();
+    let keepalive_interval = if settings.keepalive_interval_secs > 0 {
+        Some(std::time::Duration::from_secs(
+            settings.keepalive_interval_secs as u64,
+        ))
+    } else {
+        None
+    };
+    let inactivity_timeout = if settings.connection_timeout_secs > 0 {
+        Some(std::time::Duration::from_secs(
+            settings.connection_timeout_secs as u64,
+        ))
+    } else {
+        None
+    };
+
     let config = Arc::new(client::Config {
         preferred: preferred_algorithms(),
+        keepalive_interval,
+        keepalive_max: settings.keepalive_max as usize,
+        inactivity_timeout,
         ..Default::default()
     });
 
@@ -310,6 +332,7 @@ fn connect_via_cloudflare_tunnel(
     profile: &ConnectionProfile,
 ) -> Result<(ProcessStream, Child), AppError> {
     let cloudflared = resolve_cloudflared_path()?;
+    log::info!("Launching cloudflared at {:?} for host '{}'", cloudflared, profile.hostname);
     let mut child = Command::new(&cloudflared)
         .arg("access")
         .arg("ssh")
@@ -342,30 +365,29 @@ fn resolve_cloudflared_path() -> Result<PathBuf, AppError> {
         return Ok(path_name);
     }
 
-    let mut candidates = Vec::new();
-    if let Ok(program_files_x86) = std::env::var("ProgramFiles(x86)") {
-        candidates.push(
-            Path::new(&program_files_x86)
-                .join("cloudflared")
-                .join("cloudflared.exe"),
-        );
-    }
-    if let Ok(program_files) = std::env::var("ProgramFiles") {
-        candidates.push(
-            Path::new(&program_files)
-                .join("cloudflared")
-                .join("cloudflared.exe"),
-        );
+    // Linux-specific candidate paths
+    let candidates = [
+        PathBuf::from("/usr/local/bin/cloudflared"),
+        PathBuf::from("/usr/bin/cloudflared"),
+        PathBuf::from("/snap/bin/cloudflared"),
+    ];
+
+    // Also check ~/.local/bin
+    if let Some(home) = std::env::var_os("HOME") {
+        let local_bin = Path::new(&home).join(".local/bin/cloudflared");
+        if local_bin.is_file() {
+            return Ok(local_bin);
+        }
     }
 
-    for candidate in candidates {
+    for candidate in &candidates {
         if candidate.is_file() {
-            return Ok(candidate);
+            return Ok(candidate.clone());
         }
     }
 
     Err(AppError::Connection(
-        "Failed to start cloudflared: program not found. Make sure cloudflared is installed and on PATH.".into(),
+        "Failed to start cloudflared: program not found. Install cloudflared and ensure it is on PATH.".into(),
     ))
 }
 
@@ -379,8 +401,6 @@ fn command_exists(command: &Path) -> bool {
     };
 
     std::env::split_paths(&path_var).any(|dir| {
-        let exe = dir.join(format!("{}.exe", command.display()));
-        let bare = dir.join(command);
-        exe.is_file() || bare.is_file()
+        dir.join(command).is_file()
     })
 }

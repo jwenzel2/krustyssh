@@ -1,6 +1,6 @@
 use uuid::Uuid;
 
-use super::window::KeyItem;
+use super::types::KeyItem;
 use crate::app::SharedState;
 use crate::config::Settings;
 use crate::keys::generate::{generate_keypair, import_keypair};
@@ -9,15 +9,12 @@ use crate::models::connection::{AuthMethod, ConnectionProfile, KeyAlgorithm};
 use crate::models::tunnel::TunnelConfig;
 
 /// Build key names list for the connection dialog.
-pub fn build_key_names(state: &SharedState) -> (Vec<slint::SharedString>, Vec<Uuid>) {
+pub fn build_key_names(state: &SharedState) -> (Vec<String>, Vec<Uuid>) {
     let store = state.key_store.lock().unwrap();
-    let mut names = vec![slint::SharedString::from("(None)")];
+    let mut names = vec!["(None)".to_string()];
     let mut ids = vec![Uuid::nil()];
     for k in &store.keys {
-        names.push(slint::SharedString::from(format!(
-            "{} ({})",
-            k.name, k.algorithm
-        )));
+        names.push(format!("{} ({})", k.name, k.algorithm));
         ids.push(k.id);
     }
     (names, ids)
@@ -42,9 +39,9 @@ pub fn build_key_items(state: &SharedState) -> Vec<KeyItem> {
                 })
                 .unwrap_or_else(|_| k.public_key_fingerprint.clone());
             KeyItem {
-                id: k.id.to_string().into(),
-                name: k.name.clone().into(),
-                subtitle: format!("{} - {}", k.algorithm, pub_preview).into(),
+                id: k.id.to_string(),
+                name: k.name.clone(),
+                subtitle: format!("{} - {}", k.algorithm, pub_preview),
                 index: idx as i32,
             }
         })
@@ -214,41 +211,6 @@ pub fn copy_public_key(state: &SharedState, index: usize) -> Result<String, Stri
 }
 
 /// Save preferences.
-pub fn save_preferences(
-    state: &SharedState,
-    font_family: &str,
-    font_size: u32,
-    scrollback_lines: i64,
-    terminal_type: &str,
-    terminal_color_scheme: &str,
-    app_font_family: &str,
-    app_font_size: u32,
-    button_font_size: u32,
-    connection_name_font_size: u32,
-    connection_subtitle_font_size: u32,
-) -> Result<(), String> {
-    let new_settings = Settings {
-        font_family: font_family.to_string(),
-        font_size,
-        scrollback_lines,
-        default_terminal_type: terminal_type.to_string(),
-        terminal_color_scheme: terminal_color_scheme.to_string(),
-        app_font_family: app_font_family.to_string(),
-        app_font_size,
-        button_font_size,
-        connection_name_font_size,
-        connection_subtitle_font_size,
-    };
-
-    if let Err(e) = new_settings.save() {
-        return Err(format!("Failed to save settings: {e}"));
-    }
-
-    let mut settings = state.settings.lock().unwrap();
-    *settings = new_settings;
-    Ok(())
-}
-
 /// Create a tunnel config from dialog values.
 pub fn create_tunnel_config(
     name: &str,

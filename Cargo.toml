@@ -1,22 +1,15 @@
 [package]
-name = "wrustyssh"
-version = "3.4.0"
+name = "krustyssh"
+version = "4.2.0"
 edition = "2021"
 authors = ["Jeremiah Wenzel"]
-description = "A Slint-based SSH client with tabbed terminals"
-
-[package.metadata.wix]
-eula = false
+description = "A Qt6-based SSH client with tabbed terminals for Linux"
 
 [dependencies]
-# GUI
-slint = "1"
-
-# Terminal emulation
-vt100 = "0.15"
-
-# Font rendering for terminal
-fontdue = "0.9"
+# Qt6 bindings
+cxx = "1"
+cxx-qt = "0.8"
+cxx-qt-lib = { version = "0.8", features = ["qt_full"] }
 
 # Native file dialogs
 rfd = "0.15"
@@ -44,6 +37,9 @@ aes-gcm = "0.10"
 argon2 = "0.5"
 base64 = "0.22"
 
+# PTY for QTermWidget bridge
+nix = { version = "0.31", features = ["term", "process"] }
+
 # Utilities
 directories = "6"
 zeroize = { version = "1", features = ["derive"] }
@@ -54,9 +50,5 @@ log = "0.4"
 env_logger = "0.11"
 rand = "0.8"
 
-# Pin windows-sys to avoid dlltool requirement on GNU toolchain
-windows-sys = "0.52"
-
 [build-dependencies]
-slint-build = "1"
-embed-resource = "3"
+cxx-qt-build = "0.8"

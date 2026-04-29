@@ -1,5 +1,3 @@
-#![windows_subsystem = "windows"]
-
 #[allow(dead_code)]
 mod app;
 #[allow(dead_code)]
@@ -17,10 +15,6 @@ mod storage;
 mod ui;
 
 use std::sync::OnceLock;
-
-use app::SharedState;
-use slint::ComponentHandle;
-use ui::window::MainWindow;
 
 static TOKIO_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -54,18 +48,19 @@ fn panic_log_path() -> Option<std::path::PathBuf> {
     Some(path)
 }
 
-/// Remove any leftover panic.log from a previous run to limit exposure of
-/// sensitive data that may have been captured in stack traces.
 fn wipe_panic_log() {
     if let Some(path) = panic_log_path() {
         let _ = std::fs::remove_file(path);
     }
 }
 
+// C++ main window entry point
+extern "C" {
+    fn krustyssh_run_qt(argc: std::os::raw::c_int, argv: *mut *mut std::os::raw::c_char) -> std::os::raw::c_int;
+}
+
 fn main() {
     env_logger::init();
-    // SAFETY: Called before any threads are spawned, so no data race is possible.
-    unsafe { std::env::set_var("SLINT_STYLE", "fluent-dark") };
     install_panic_hook();
     wipe_panic_log();
 
@@ -77,10 +72,15 @@ fn main() {
     // Initialize the Tokio runtime eagerly
     let _ = runtime();
 
-    let main_window = MainWindow::new().unwrap();
-    let state = SharedState::new();
+    // Forward command line args to Qt
+    let args: Vec<std::ffi::CString> = std::env::args()
+        .map(|a| std::ffi::CString::new(a).unwrap())
+        .collect();
+    let mut argv: Vec<*mut std::os::raw::c_char> = args.iter()
+        .map(|a| a.as_ptr() as *mut std::os::raw::c_char)
+        .collect();
+    let argc = argv.len() as std::os::raw::c_int;
 
-    ui::window::setup(&main_window, state);
-
-    main_window.run().unwrap();
+    let exit_code = unsafe { krustyssh_run_qt(argc, argv.as_mut_ptr()) };
+    std::process::exit(exit_code);
 }

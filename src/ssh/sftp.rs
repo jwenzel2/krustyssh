@@ -76,6 +76,7 @@ pub fn spawn_sftp_session(
     profile: ConnectionProfile,
     password: Option<Zeroizing<String>>,
     key_passphrase: Option<Zeroizing<String>>,
+    ssh_event_tx: async_channel::Sender<SshEvent>,
     event_tx: async_channel::Sender<SftpEvent>,
 ) -> async_channel::Sender<SftpCommand> {
     let (cmd_tx, cmd_rx) = async_channel::bounded::<SftpCommand>(64);
@@ -83,7 +84,15 @@ pub fn spawn_sftp_session(
     let rt = crate::runtime();
     rt.spawn(async move {
         if let Err(e) =
-            run_sftp_session(profile, password, key_passphrase, event_tx.clone(), cmd_rx).await
+            run_sftp_session(
+                profile,
+                password,
+                key_passphrase,
+                ssh_event_tx,
+                event_tx.clone(),
+                cmd_rx,
+            )
+            .await
         {
             let _ = event_tx.send(SftpEvent::Error(e.to_string())).await;
             let _ = event_tx.send(SftpEvent::Disconnected).await;
@@ -97,12 +106,10 @@ async fn run_sftp_session(
     profile: ConnectionProfile,
     password: Option<Zeroizing<String>>,
     key_passphrase: Option<Zeroizing<String>>,
+    ssh_event_tx: async_channel::Sender<SshEvent>,
     event_tx: async_channel::Sender<SftpEvent>,
     cmd_rx: async_channel::Receiver<SftpCommand>,
 ) -> Result<(), AppError> {
-    // We need a separate event channel for the SSH layer (we ignore its events)
-    let (ssh_event_tx, _ssh_event_rx) = async_channel::bounded::<SshEvent>(16);
-
     let session_connection = establish_session(
         &profile,
         password.as_ref(),

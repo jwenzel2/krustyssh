@@ -1,0 +1,46 @@
+# Maintainer: Jeremiah Wenzel
+pkgname=krustyssh
+pkgver=4.2.0
+pkgrel=1
+pkgdesc="Qt6-based SSH client with tabbed terminals"
+arch=('x86_64')
+url="https://github.com/jeremiahwenzel/krustyssh"
+license=('custom')
+depends=('qt6-base' 'qtermwidget')
+makedepends=('rust' 'cargo' 'cmake' 'pkgconf')
+provides=('krustyssh')
+conflicts=('krustyssh')
+options=('!lto')
+source=()
+
+# Build from the local working tree rather than a downloaded tarball.
+# Run `makepkg -si` from this directory to build and install.
+_projroot="$startdir/../.."
+
+prepare() {
+    if [[ ! -f "$_projroot/Cargo.toml" ]]; then
+        echo "error: cannot find project root at $_projroot" >&2
+        return 1
+    fi
+}
+
+build() {
+    cd "$_projroot"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_HOME="$srcdir/cargo-home"
+    cargo build --release --locked --target-dir "$CARGO_TARGET_DIR"
+}
+
+package() {
+    install -Dm755 "$srcdir/target/release/krustyssh" \
+        "$pkgdir/usr/bin/krustyssh"
+
+    install -Dm644 "$_projroot/icon.png" \
+        "$pkgdir/usr/share/pixmaps/krustyssh.png"
+    install -Dm644 "$_projroot/icon.png" \
+        "$pkgdir/usr/share/icons/hicolor/512x512/apps/krustyssh.png"
+
+    install -Dm644 "$_projroot/packaging/krustyssh.desktop" \
+        "$pkgdir/usr/share/applications/krustyssh.desktop"
+}

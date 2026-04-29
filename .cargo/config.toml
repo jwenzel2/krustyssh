@@ -1,2 +1,1 @@
-[build]
-target = "x86_64-pc-windows-msvc"
+# Default target is the host system (Linux)

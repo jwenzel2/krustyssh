@@ -1,4 +1,4 @@
-use super::window::ConnectionItem;
+use super::types::ConnectionItem;
 use crate::app::SharedState;
 use crate::models::connection::ConnectionProfile;
 
@@ -20,9 +20,9 @@ pub fn build_connection_items(state: &SharedState, filter: &str) -> Vec<Connecti
             name.contains(&filter) || subtitle.contains(&filter)
         })
         .map(|(idx, p)| ConnectionItem {
-            id: p.id.to_string().into(),
-            name: p.name.clone().into(),
-            subtitle: format!("{}@{}:{}", p.username, p.hostname, p.port).into(),
+            id: p.id.to_string(),
+            name: p.name.clone(),
+            subtitle: format!("{}@{}:{}", p.username, p.hostname, p.port),
             index: idx as i32,
         })
         .collect()
