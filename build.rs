@@ -1042,8 +1042,10 @@ void MainWindow::setupUi()
     sidebarLayout->addLayout(bottomRow1);
 
     auto *bottomRow2 = new QHBoxLayout();
-    auto *backupBtn = new QPushButton("Backup Connections");
-    auto *restoreBtn = new QPushButton("Restore Connections");
+    auto *backupBtn = new QPushButton("Backup\nConnections");
+    auto *restoreBtn = new QPushButton("Restore\nConnections");
+    backupBtn->setMinimumHeight(48);
+    restoreBtn->setMinimumHeight(48);
     connect(backupBtn, &QPushButton::clicked, this, &MainWindow::onBackupConnections);
     connect(restoreBtn, &QPushButton::clicked, this, &MainWindow::onRestoreConnections);
     bottomRow2->addWidget(backupBtn);
@@ -1604,7 +1606,7 @@ void MainWindow::onPreferences()
 
     QDialog dlg(this);
     dlg.setWindowTitle("Preferences");
-    dlg.resize(640, 460);
+    dlg.resize(720, 520);
 
     auto *mainLayout = new QVBoxLayout(&dlg);
 
@@ -1612,7 +1614,8 @@ void MainWindow::onPreferences()
     mainLayout->addLayout(body, 1);
 
     auto *sidebar = new QListWidget();
-    sidebar->setMaximumWidth(160);
+    sidebar->setMinimumWidth(184);
+    sidebar->setMaximumWidth(200);
     sidebar->addItem("Terminal");
     sidebar->addItem("Connection");
     sidebar->addItem("Interface");
@@ -1660,6 +1663,11 @@ void MainWindow::onPreferences()
     QString curScheme = m_controller->get_setting(QString("terminal_color_scheme"));
     int sIdx = colorScheme->findText(curScheme);
     if (sIdx >= 0) colorScheme->setCurrentIndex(sIdx);
+    else {
+        int fallbackIdx = colorScheme->findText("BreezeModified");
+        if (fallbackIdx < 0) fallbackIdx = colorScheme->findText("Linux");
+        if (fallbackIdx >= 0) colorScheme->setCurrentIndex(fallbackIdx);
+    }
     tForm->addRow("Color scheme:", colorScheme);
 
     auto *cursorShape = new QComboBox();
@@ -1748,9 +1756,27 @@ void MainWindow::onPreferences()
     // ── OK / Cancel ──
     auto *buttons = new QDialogButtonBox(
         QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto *resetButton = buttons->addButton("Restore Defaults", QDialogButtonBox::ResetRole);
     mainLayout->addWidget(buttons);
 
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::clicked, &dlg, [&](QAbstractButton *button) {
+        if (button != resetButton) return;
+        auto answer = QMessageBox::question(
+            &dlg, "Restore Defaults",
+            "Reset all preferences to their defaults? The UI font changes immediately; session settings apply to new sessions.",
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) return;
+
+        QString err = m_controller->reset_preferences();
+        if (!err.isEmpty()) {
+            QMessageBox::warning(&dlg, "Restore Defaults", err);
+            return;
+        }
+        applyAppFont();
+        refreshConnectionList();
+        dlg.accept();
+    });
     connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
         QJsonObject o;
         o["font_family"] = fontCombo->currentFont().family();
@@ -1848,7 +1874,17 @@ void MainWindow::addTerminalTab(const QString &sessionId, const QString &title)
     // Pull user-configured appearance from settings. These are applied per
     // new tab — existing tabs keep their current styling until reopened.
     QString colorScheme = m_controller->get_setting(QString("terminal_color_scheme"));
-    if (colorScheme.isEmpty()) colorScheme = "Linux";
+    QStringList availableSchemes = QTermWidget::availableColorSchemes();
+    if (colorScheme == "Breeze") colorScheme = "BreezeModified";
+    if (!availableSchemes.contains(colorScheme)) {
+        if (availableSchemes.contains("BreezeModified")) {
+            colorScheme = "BreezeModified";
+        } else if (availableSchemes.contains("Linux")) {
+            colorScheme = "Linux";
+        } else if (!availableSchemes.isEmpty()) {
+            colorScheme = availableSchemes.first();
+        }
+    }
     term->setColorScheme(colorScheme);
     term->setScrollBarPosition(QTermWidgetInterface::ScrollBarRight);
 
@@ -1868,41 +1904,6 @@ void MainWindow::addTerminalTab(const QString &sessionId, const QString &title)
     bool blink = (blinkStr == "true");
     term->setBlinkingCursor(blink);
 
-    // Paint the widget with the color scheme's background immediately so any
-    // pre-init rendering glitch is hidden behind the eventual terminal color
-    // until QTermWidget draws its first frame. QTermWidget doesn't expose a
-    // public API to query a scheme's background, so we use a lookup table for
-    // the schemes we ship, falling back to black for unknown schemes.
-    QColor bgColor = Qt::black;
-    static const QMap<QString, QColor> schemeBg = {
-        {"Linux", QColor(0, 0, 0)},
-        {"GreenOnBlack", QColor(0, 0, 0)},
-        {"WhiteOnBlack", QColor(0, 0, 0)},
-        {"DarkPastels", QColor(0x2C, 0x2C, 0x2C)},
-        {"BlackOnWhite", QColor(255, 255, 255)},
-        {"BlackOnLightYellow", QColor(255, 255, 221)},
-        {"BlackOnRandomLight", QColor(255, 255, 255)},
-        {"BreezeModified", QColor(0x23, 0x26, 0x29)},
-        {"Breeze", QColor(0x23, 0x26, 0x29)},
-        {"Campbell", QColor(0x0C, 0x0C, 0x0C)},
-        {"Solarized", QColor(0x00, 0x2B, 0x36)},
-        {"SolarizedLight", QColor(0xFD, 0xF6, 0xE3)},
-        {"Tango", QColor(0x2E, 0x34, 0x36)},
-        {"Ubuntu", QColor(0x30, 0x0A, 0x24)},
-        {"VibrantInk", QColor(0x00, 0x00, 0x00)},
-        {"XTerm", QColor(0x00, 0x00, 0x00)},
-        {"Oxygen", QColor(0xFF, 0xFF, 0xFF)},
-    };
-    if (schemeBg.contains(colorScheme)) {
-        bgColor = schemeBg.value(colorScheme);
-    }
-    term->setAutoFillBackground(true);
-    QPalette termPalette = term->palette();
-    termPalette.setColor(QPalette::Window, bgColor);
-    termPalette.setColor(QPalette::Base, bgColor);
-    term->setPalette(termPalette);
-    term->setStyleSheet(QString("background-color: %1;").arg(bgColor.name()));
-
     QString fontFamily = m_controller->get_setting(QString("font_family"));
     if (fontFamily.isEmpty()) fontFamily = "Monospace";
     QString fontSizeStr = m_controller->get_setting(QString("font_size"));
@@ -1912,6 +1913,9 @@ void MainWindow::addTerminalTab(const QString &sessionId, const QString &title)
     term->setTerminalFont(font);
 
     term->startTerminalTeletype();
+    // Reapply the scheme after the terminal display and emulator are active.
+    // This keeps the first frame consistent with QTermWidget's own palette.
+    term->setColorScheme(colorScheme);
 
     // Get the PTY slave fd and set raw mode to disable line discipline
     // processing (echo, canonical mode, signal chars, output post-processing).

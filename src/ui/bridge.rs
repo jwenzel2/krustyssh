@@ -107,6 +107,9 @@ pub mod ffi {
         ) -> QString;
 
         #[qinvokable]
+        fn reset_preferences(self: Pin<&mut AppController>) -> QString;
+
+        #[qinvokable]
         fn start_ssh_session(
             self: Pin<&mut AppController>,
             conn_index: i32,
@@ -189,6 +192,7 @@ use std::sync::{Arc, Mutex};
 use cxx_qt_lib::QString;
 
 use crate::app::SharedState;
+use crate::config::Settings;
 use crate::models::connection::AuthMethod;
 use crate::ui::connection_list;
 use crate::ui::dialogs;
@@ -517,6 +521,16 @@ impl ffi::AppController {
             settings.cursor_blink = v;
         }
 
+        if let Err(e) = settings.save() {
+            return QString::from(&format!("Failed to save: {}", e)[..]);
+        }
+        *state.settings.lock().unwrap() = settings;
+        QString::from("")
+    }
+
+    fn reset_preferences(self: Pin<&mut Self>) -> QString {
+        let state = with_state!(self, "Not initialized");
+        let settings = Settings::default();
         if let Err(e) = settings.save() {
             return QString::from(&format!("Failed to save: {}", e)[..]);
         }
