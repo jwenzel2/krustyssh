@@ -77,6 +77,8 @@ const MAIN_WINDOW_H: &str = r#"
 #include <QEvent>
 #include <QResizeEvent>
 #include <QPalette>
+#include <QSettings>
+#include <QStandardPaths>
 #include <QColor>
 #include <QMap>
 #include <QTreeWidget>
@@ -289,6 +291,7 @@ private:
     QMap<int, QString> m_tabSessions;
     QMap<QString, int> m_sessionTabs;
     QMap<QString, int> m_sessionSlaveFds;
+    QMap<QString, QByteArray> m_pendingOutput;
     QMap<QString, SftpTab *> m_sftpTabs;
 };
 
@@ -306,6 +309,8 @@ const MAIN_WINDOW_CPP: &str = r#"
 #include <QJsonObject>
 #include <unistd.h>
 #include <termios.h>
+#include <fcntl.h>
+#include <cerrno>
 
 // No app-wide stylesheet — the app inherits the system Qt theme
 // (Breeze/Fusion/etc.) in full so buttons, inputs, tabs, scrollbars
@@ -1022,12 +1027,27 @@ void SftpTab::updateTabTitles()
 void SftpTab::appendLog(const QString &level, const QString &msg)
 {
     if (!m_log) return;
+    // Status colours come from the desktop colour scheme (KDE's
+    // ForegroundNegative/Neutral/Positive and the palette's link colour),
+    // so the log matches Breeze light/dark or any custom scheme.
+    auto schemeColor = [](const char *key, const QColor &fallback) {
+        QSettings kde(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
+                          + "/kdeglobals", QSettings::IniFormat);
+        QVariant v = kde.value(QStringLiteral("Colors:View/") + QLatin1String(key));
+        QStringList parts = v.typeId() == QMetaType::QStringList
+            ? v.toStringList() : v.toString().split(',');
+        if (parts.size() >= 3) {
+            QColor c(parts[0].trimmed().toInt(), parts[1].trimmed().toInt(), parts[2].trimmed().toInt());
+            if (c.isValid()) return c;
+        }
+        return fallback;
+    };
     QColor color = palette().color(QPalette::Text);
     QString tag = "Status:";
-    if (level == "error") { color = QColor(0xe0, 0x45, 0x3a); tag = "Error:"; }
-    else if (level == "warning") { color = QColor(0xd0, 0x8f, 0x00); tag = "Warning:"; }
-    else if (level == "success") { color = QColor(0x3d, 0xaf, 0x5a); tag = "Status:"; }
-    else if (level == "command") { color = QColor(0x3d, 0x8e, 0xd8); tag = "Command:"; }
+    if (level == "error") { color = schemeColor("ForegroundNegative", QColor(0xe0, 0x45, 0x3a)); tag = "Error:"; }
+    else if (level == "warning") { color = schemeColor("ForegroundNeutral", QColor(0xd0, 0x8f, 0x00)); tag = "Warning:"; }
+    else if (level == "success") { color = schemeColor("ForegroundPositive", QColor(0x3d, 0xaf, 0x5a)); tag = "Status:"; }
+    else if (level == "command") { color = palette().color(QPalette::Link); tag = "Command:"; }
 
     QColor dim = palette().color(QPalette::PlaceholderText);
     QString html = QString("<span style='color:%1'>%2</span> "
@@ -2681,7 +2701,14 @@ void MainWindow::addTerminalTab(const QString &sessionId, const QString &title)
     // processing (echo, canonical mode, signal chars, output post-processing).
     // The SSH server already handles all terminal processing.
     int slaveFd = term->getPtySlaveFd();
-    if (slaveFd >= 0) {
+    int flags = slaveFd >= 0 ? fcntl(slaveFd, F_GETFL) : -1;
+    if (flags < 0 || fcntl(slaveFd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        m_controller->disconnect_session(sessionId);
+        term->deleteLater();
+        QMessageBox::warning(this, "Terminal Error", "Could not open the local terminal for output.");
+        return;
+    }
+    {
         struct termios raw;
         if (tcgetattr(slaveFd, &raw) == 0) {
             cfmakeraw(&raw);
@@ -2743,6 +2770,7 @@ void MainWindow::onTabCloseRequested(int tabIndex)
         QString sessionId = m_tabSessions[tabIndex];
         m_controller->disconnect_session(sessionId);
         m_sessionSlaveFds.remove(sessionId);
+        m_pendingOutput.remove(sessionId);
         m_sftpTabs.remove(sessionId);
         m_tabSessions.remove(tabIndex);
         m_sessionTabs.remove(sessionId);
@@ -2761,15 +2789,28 @@ void MainWindow::onTabCloseRequested(int tabIndex)
 
 void MainWindow::onPollEvents()
 {
-    QString eventsJson = m_controller->poll_events();
+    // Let Qt drain the PTY between writes. Until all bytes reach the
+    // display, leave further events for this session in its bounded queue.
+    for (const QString &session : m_pendingOutput.keys()) {
+        auto &bytes = m_pendingOutput[session];
+        ssize_t n = ::write(m_sessionSlaveFds.value(session), bytes.constData(), bytes.size());
+        if (n > 0) bytes.remove(0, n);
+        else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            m_pendingOutput.remove(session);
+            m_sessionSlaveFds.remove(session);
+            m_controller->disconnect_session(session);
+            m_tabWidget->setTabText(m_sessionTabs.value(session), "Terminal output failed");
+            continue;
+        }
+        if (bytes.isEmpty()) m_pendingOutput.remove(session);
+    }
+
+    QString eventsJson = m_controller->poll_events(QStringList(m_pendingOutput.keys()).join(','));
     if (eventsJson.isEmpty()) return;
 
     QByteArray jsonBytes = eventsJson.toUtf8();
     QJsonDocument doc = QJsonDocument::fromJson(jsonBytes);
     if (!doc.isArray()) return;
-
-    // Batch terminal data per session to minimize write() calls
-    QMap<QString, QByteArray> pendingData;
 
     QJsonArray events = doc.array();
     for (const auto &eventVal : events) {
@@ -2780,7 +2821,7 @@ void MainWindow::onPollEvents()
         if (type == "data" && m_sessionSlaveFds.contains(session)) {
             QByteArray b64 = event["data"].toString().toUtf8();
             QByteArray decoded = QByteArray::fromBase64(b64);
-            pendingData[session].append(decoded);
+            m_pendingOutput[session].append(decoded);
         } else if (type == "connected") {
             // Session connected successfully
         } else if (type == "disconnected") {
@@ -2825,20 +2866,7 @@ void MainWindow::onPollEvents()
         }
     }
 
-    // Write SSH data to the PTY slave fd — flows through the PTY to
-    // QTermWidget's internal emulation and display.
-    for (auto it = pendingData.begin(); it != pendingData.end(); ++it) {
-        int fd = m_sessionSlaveFds.value(it.key(), -1);
-        if (fd < 0 || it.value().isEmpty()) continue;
-        const char *ptr = it.value().constData();
-        int remaining = it.value().size();
-        while (remaining > 0) {
-            ssize_t written = ::write(fd, ptr, remaining);
-            if (written <= 0) break;
-            ptr += written;
-            remaining -= written;
-        }
-    }
+
 }
 
 // Entry point called from Rust main()
@@ -2846,7 +2874,7 @@ extern "C" int krustyssh_run_qt(int argc, char **argv)
 {
     QApplication app(argc, argv);
     app.setApplicationName("krustyssh");
-    app.setApplicationVersion("4.2.0");
+    app.setApplicationVersion("4.4.0");
     app.setDesktopFileName("krustyssh");
 
     // Application icon — try the XDG icon theme first (populated when the

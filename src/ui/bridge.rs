@@ -141,7 +141,7 @@ pub mod ffi {
         fn connection_needs_key_passphrase(self: Pin<&mut AppController>, index: i32) -> bool;
 
         #[qinvokable]
-        fn poll_events(self: Pin<&mut AppController>) -> QString;
+        fn poll_events(self: Pin<&mut AppController>, pending_sessions: &QString) -> QString;
 
         #[qinvokable]
         fn get_pty_master_fd(self: Pin<&mut AppController>, session_id: &QString) -> i32;
@@ -653,20 +653,26 @@ impl ffi::AppController {
         }).unwrap_or(false)
     }
 
-    fn poll_events(self: Pin<&mut Self>) -> QString {
+    fn poll_events(self: Pin<&mut Self>, pending_sessions: &QString) -> QString {
         use crate::ssh::sftp::{FileOutcome, SftpEvent};
         use serde_json::{json, Value};
 
+        let pending = pending_sessions.to_string();
         let mut events: Vec<Value> = Vec::new();
         let mut i = self.rust().inner.lock().unwrap();
         let session_ids: Vec<String> = i.sessions.keys().cloned().collect();
         for sid in &session_ids {
+            if pending.split(',').any(|id| id == sid) { continue; }
             // Collect events first (to release the borrow for mutation)
             let mut ssh_events = Vec::new();
             let mut sftp_events = Vec::new();
             if let Some(session) = i.sessions.get(sid) {
-                while let Ok(event) = session.event_rx.try_recv() {
+                let mut bytes = 0;
+                for _ in 0..64 {
+                    let Ok(event) = session.event_rx.try_recv() else { break };
+                    if let crate::app::SshEvent::Data(data) = &event { bytes += data.len(); }
                     ssh_events.push(event);
+                    if bytes >= 64 * 1024 { break; }
                 }
                 if let Some(ref sftp_rx) = session.sftp_event_rx {
                     // Cap per poll so a burst cannot stall the UI thread.
