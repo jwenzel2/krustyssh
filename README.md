@@ -1,107 +1,150 @@
-# wrustyssh
+# krustyssh
 
-A Windows SSH client built with Rust and [Slint](https://slint.dev/), featuring tabbed terminals, SFTP file transfers, SSH key management, port forwarding, and Cloudflare Tunnel support.
+A Linux SSH client built with Rust and Qt6. It gives you tabbed SSH terminals, a dual-pane SFTP file manager, SSH key management, and Cloudflare Tunnel support, and it follows your desktop's Qt theme (it is designed with KDE Plasma / Breeze in mind).
 
-> This is a Windows port of [grustyssh](https://github.com/jwenzel2/grustysshwin), originally a GTK4/libadwaita Linux application. The UI has been rebuilt with Slint for native Windows support.
+The UI is Qt Widgets driven from Rust through [cxx-qt](https://github.com/KDAB/cxx-qt), the terminal is [QTermWidget](https://github.com/lxqt/qtermwidget) (Qt6 build), and SSH/SFTP is handled by [russh](https://github.com/Eugeny/russh).
 
-## Prerequisites
+> krustyssh is the third generation of this app: it started as grustyssh (GTK4/libadwaita), was ported to Windows as wrustyssh (Slint), and was ported back to Linux on Qt6 as krustyssh.
 
-### Rust Toolchain
+## Features
 
-Download and run the Rust installer from https://rustup.rs.
+- **Saved connections** with name, host, port, username, and authentication by password, public key, or both. Passwords are asked for at connect time and are not saved.
+- **Tabbed SSH terminals** using QTermWidget, with configurable font, font size, scrollback, `$TERM`, color scheme, and cursor shape and blink.
+- **Dual-pane SFTP window** in the style of a desktop FTP client:
+  - local and remote file panes with sizes, types, dates, permissions, and owners
+  - upload and download by button, context menu, or drag and drop
+  - create, rename, and delete files and folders on either side
+  - a transfer queue with progress and speed, plus tabs for queued, failed, and successful transfers (retry failed ones from the context menu)
+  - an "already exists" prompt with overwrite, overwrite if newer, or skip, and an option to apply it to the rest of the transfer
+- **SSH key manager**: generate Ed25519, ECDSA P-256, or RSA 4096 keys, import existing keys, copy a public key to the clipboard, and export or import an encrypted key backup (AES-256-GCM, passphrase stretched with Argon2id).
+- **Host key verification** with a prompt showing the fingerprint for new or changed hosts.
+- **Cloudflare Tunnel**: connections can go through `cloudflared access ssh` (requires `cloudflared` on your `PATH`, in `/usr/bin`, `/usr/local/bin`, `/snap/bin`, or `~/.local/bin`).
+- **Connection backup and restore** to and from a JSON file.
+- **Preferences** for terminal appearance, keepalive and inactivity timeout, and UI font sizes.
 
-The minimum supported Rust edition is **2021**. Any recent stable toolchain will work. The project targets `x86_64-pc-windows-msvc` by default (configured in `.cargo/config.toml`).
+## Requirements
 
-### Visual Studio Build Tools
+- A recent stable Rust toolchain (edition 2021), e.g. from [rustup](https://rustup.rs)
+- Qt 6 (Core, Gui, Widgets) with development headers and `qmake`
+- QTermWidget built for Qt6 (`libqtermwidget6`, headers in `/usr/include/qtermwidget6`)
+- A C++17 compiler, `cmake`, and `pkg-config`
+- Optional: `cloudflared` for Cloudflare Tunnel connections
 
-Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **"Desktop development with C++"** workload. This provides the MSVC compiler, Windows SDK, and linker required by Rust.
+### Arch Linux
+
+```sh
+sudo pacman -S --needed rust cmake pkgconf qt6-base qtermwidget
+```
+
+On Arch, the `qtermwidget` package is the Qt6 build.
+
+<!-- TODO: package names below are unverified. -->
+### Debian / Ubuntu
+
+```sh
+sudo apt install build-essential cmake pkg-config qt6-base-dev libqtermwidget6-dev
+```
+
+Ubuntu 24.04 does not ship a Qt6 QTermWidget package, so you may need to build [QTermWidget](https://github.com/lxqt/qtermwidget) from source there.
+
+### Fedora
+
+```sh
+sudo dnf install gcc-c++ cmake pkgconf qt6-qtbase-devel qtermwidget-devel
+```
 
 ## Building
 
-### Debug Build
-
 ```sh
-cargo build
-```
-
-The binary is output to `target/x86_64-pc-windows-msvc/debug/wrustyssh.exe`.
-
-### Release Build
-
-```sh
+git clone https://github.com/jwenzel2/krustyssh.git
+cd krustyssh
 cargo build --release
 ```
 
-The binary is output to `target/x86_64-pc-windows-msvc/release/wrustyssh.exe`. Release builds enable optimizations and are significantly faster at runtime.
+The binary is written to `target/release/krustyssh`.
 
-## Running
+If more than one Qt version is installed, point the build at Qt 6's `qmake`:
 
 ```sh
-cargo run
+QMAKE=/usr/lib/qt6/bin/qmake cargo build --release
 ```
 
-Or for a release build:
+The build script expects the QTermWidget headers in `/usr/include/qtermwidget6` and links against `libqtermwidget6`.
+
+## Running
 
 ```sh
 cargo run --release
 ```
 
-### Logging
-
-Set the `RUST_LOG` environment variable to control log verbosity:
+Set `RUST_LOG` to control log output:
 
 ```sh
-set RUST_LOG=info && cargo run
-set RUST_LOG=debug && cargo run
-set RUST_LOG=wrustyssh=debug && cargo run
+RUST_LOG=info cargo run --release
+RUST_LOG=krustyssh=debug cargo run --release
 ```
 
-## Creating an MSI Installer (Optional)
+Use release builds for real use; debug builds are much slower at encryption, which makes SFTP transfers crawl.
 
-The project includes WiX metadata in `Cargo.toml` and a WiX template in `wix/` for building an MSI installer with [cargo-wix](https://github.com/volks73/cargo-wix):
+## Installing on Arch Linux
+
+An Arch `PKGBUILD` in `packaging/arch` builds from your local checkout (not from a downloaded tarball):
 
 ```sh
-cargo install cargo-wix
-cargo wix
+cd packaging/arch
+cargo generate-lockfile --manifest-path ../../Cargo.toml   # only if Cargo.lock is missing
+makepkg -si
 ```
 
-This requires [WiX Toolset v3](https://wixtoolset.org/) to be installed.
+This installs the binary to `/usr/bin/krustyssh`, plus the icon and a `.desktop` entry so it shows up in your application menu.
 
-## Project Structure
+The `PKGBUILD` builds with `--locked`, and `Cargo.lock` is not committed, so a fresh clone needs the lockfile generated first.
+
+## Where your data lives
+
+| What | Path |
+|------|------|
+| Connections | `~/.config/krustyssh/profiles.json` |
+| Settings | `~/.config/krustyssh/settings.json` |
+| Known host keys | `~/.config/krustyssh/known_hosts` |
+| SSH keys and key index | `~/.local/share/krustyssh/keys/`, `~/.local/share/krustyssh/keys.json` |
+
+These follow `XDG_CONFIG_HOME` and `XDG_DATA_HOME` if you set them.
+
+## Project structure
 
 ```
-wrustyssh/
-├── .cargo/
-│   └── config.toml      # Build target configuration (MSVC)
+krustyssh/
+├── build.rs              # Build script: writes the Qt C++ UI (main window, dialogs,
+│                         # SFTP window) to OUT_DIR and compiles it with cxx-qt-build
 ├── src/
 │   ├── main.rs           # Entry point
-│   ├── app.rs            # Application logic
-│   ├── config.rs         # Configuration management
+│   ├── app.rs            # Application state and logic
+│   ├── config.rs         # Config and data paths
 │   ├── error.rs          # Error types
-│   ├── keys/             # SSH key management
-│   ├── models/           # Data models (connections, etc.)
-│   ├── ssh/              # SSH session and SFTP implementation
-│   ├── storage/          # Persistent storage
-│   └── ui/               # Slint UI definitions and handlers
-│       └── window.slint  # Main UI layout
-├── fonts/                # Bundled fonts for terminal rendering
-├── wix/                  # WiX installer template
-├── build.rs              # Build script (compiles Slint UI, embeds Windows resources)
-├── app.rc                # Windows resource file (embeds application icon)
-├── wrusty.ico            # Application icon
-└── Cargo.toml            # Project manifest and dependencies
+│   ├── keys/             # Key generation and encrypted key storage
+│   ├── models/           # Connection, key, and tunnel models
+│   ├── ssh/              # SSH sessions, SFTP, host keys, Cloudflare Tunnel
+│   ├── storage/          # Saved connection profiles
+│   └── ui/               # cxx-qt bridge between Rust and the Qt UI
+├── packaging/
+│   ├── arch/PKGBUILD     # Arch Linux package
+│   └── krustyssh.desktop # Desktop entry
+├── icon.png              # Application icon
+└── Cargo.toml
 ```
 
-## Key Dependencies
+Note that the Qt C++ code is not in separate `.cpp`/`.h` files: it lives as string constants in `build.rs`, which writes them out at build time.
 
-| Crate | Purpose |
-|-------|---------|
-| `slint` | GUI framework |
-| `russh` / `russh-keys` / `russh-sftp` | SSH protocol, key handling, and SFTP |
-| `ssh-key` | SSH key parsing and generation |
-| `vt100` | Terminal emulation |
-| `fontdue` | Font rendering for the terminal |
+## Key dependencies
+
+| Crate / library | Purpose |
+|-----------------|---------|
+| `cxx-qt`, `cxx-qt-lib`, `cxx-qt-build` | Rust and Qt6 bindings |
+| QTermWidget (Qt6) | Terminal widget |
+| `russh`, `russh-keys`, `russh-sftp` | SSH protocol, key handling, and SFTP |
+| `ssh-key` | Key parsing and generation |
+| `nix` | PTY bridge between SSH channels and QTermWidget |
 | `tokio` | Async runtime |
-| `rfd` | Native file dialogs |
-| `arboard` | Clipboard access |
-| `serde` / `serde_json` | Configuration serialization |
+| `aes-gcm`, `argon2` | Encrypted key backups |
+| `serde`, `serde_json` | Config and profile storage |
