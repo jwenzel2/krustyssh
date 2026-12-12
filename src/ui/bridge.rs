@@ -160,9 +160,12 @@ pub mod ffi {
         fn respond_sftp_conflict(
             self: Pin<&mut AppController>,
             session_id: &QString,
-            replace: bool,
+            choice: i32,
             apply_to_all: bool,
         );
+
+        #[qinvokable]
+        fn cancel_sftp_transfers(self: Pin<&mut AppController>, session_id: &QString);
 
         #[qinvokable]
         fn get_connection_json(self: Pin<&mut AppController>, index: i32) -> QString;
@@ -209,6 +212,7 @@ struct SessionState {
     host_key_response_tx: Option<async_channel::Sender<bool>>,
     sftp_conflict_response_tx:
         Option<async_channel::Sender<crate::ssh::sftp::SftpConflictResponse>>,
+    sftp_control: Option<Arc<crate::ssh::sftp::TransferControl>>,
 }
 
 /// Inner mutable state behind Arc<Mutex> to keep the QObject struct Unpin.
@@ -560,7 +564,7 @@ impl ffi::AppController {
         self.rust().inner.lock().unwrap().sessions.insert(session_id.clone(), SessionState {
             cmd_tx, event_rx, pty_master_fd: None, is_sftp: false,
             sftp_cmd_tx: None, sftp_event_rx: None, host_key_response_tx: None,
-            sftp_conflict_response_tx: None,
+            sftp_conflict_response_tx: None, sftp_control: None,
         });
         QString::from(&session_id[..])
     }
@@ -580,7 +584,7 @@ impl ffi::AppController {
         let (event_tx, event_rx) = async_channel::bounded(256);
         let (sftp_event_tx, sftp_event_rx) = async_channel::bounded(256);
 
-        let sftp_cmd_tx = crate::ssh::sftp::spawn_sftp_session(
+        let sftp_handle = crate::ssh::sftp::spawn_sftp_session(
             profile,
             password_opt,
             key_passphrase_opt,
@@ -591,8 +595,9 @@ impl ffi::AppController {
 
         self.rust().inner.lock().unwrap().sessions.insert(session_id.clone(), SessionState {
             cmd_tx: dummy_cmd_tx, event_rx, pty_master_fd: None, is_sftp: true,
-            sftp_cmd_tx: Some(sftp_cmd_tx), sftp_event_rx: Some(sftp_event_rx),
+            sftp_cmd_tx: Some(sftp_handle.cmd_tx), sftp_event_rx: Some(sftp_event_rx),
             host_key_response_tx: None, sftp_conflict_response_tx: None,
+            sftp_control: Some(sftp_handle.control),
         });
         QString::from(&session_id[..])
     }
@@ -621,6 +626,7 @@ impl ffi::AppController {
         let mut i = self.rust().inner.lock().unwrap();
         if let Some(session) = i.sessions.remove(&sid) {
             if session.is_sftp {
+                if let Some(control) = session.sftp_control { control.cancel_all(); }
                 if let Some(tx) = session.sftp_cmd_tx { let _ = tx.try_send(crate::ssh::sftp::SftpCommand::Disconnect); }
             } else {
                 let _ = session.cmd_tx.try_send(crate::app::SshCommand::Disconnect);
@@ -648,11 +654,14 @@ impl ffi::AppController {
     }
 
     fn poll_events(self: Pin<&mut Self>) -> QString {
-        let mut events = Vec::new();
+        use crate::ssh::sftp::{FileOutcome, SftpEvent};
+        use serde_json::{json, Value};
+
+        let mut events: Vec<Value> = Vec::new();
         let mut i = self.rust().inner.lock().unwrap();
         let session_ids: Vec<String> = i.sessions.keys().cloned().collect();
         for sid in &session_ids {
-            // Collect SSH events first (to release borrow for mutation)
+            // Collect events first (to release the borrow for mutation)
             let mut ssh_events = Vec::new();
             let mut sftp_events = Vec::new();
             if let Some(session) = i.sessions.get(sid) {
@@ -660,80 +669,128 @@ impl ffi::AppController {
                     ssh_events.push(event);
                 }
                 if let Some(ref sftp_rx) = session.sftp_event_rx {
-                    while let Ok(event) = sftp_rx.try_recv() {
-                        sftp_events.push(event);
+                    // Cap per poll so a burst cannot stall the UI thread.
+                    while sftp_events.len() < 2000 {
+                        match sftp_rx.try_recv() {
+                            Ok(event) => sftp_events.push(event),
+                            Err(_) => break,
+                        }
                     }
                 }
             }
 
-            // Process SSH events
+            // All JSON goes through serde_json so names containing quotes,
+            // backslashes, newlines or control characters stay valid.
             for event in ssh_events {
-                let json = match &event {
-                    crate::app::SshEvent::Connected =>
-                        format!(r#"{{"session":"{}","type":"connected"}}"#, sid),
+                let v = match &event {
+                    crate::app::SshEvent::Connected => json!({"session": sid, "type": "connected"}),
                     crate::app::SshEvent::Data(data) => {
                         let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data);
-                        format!(r#"{{"session":"{}","type":"data","data":"{}"}}"#, sid, b64)
+                        json!({"session": sid, "type": "data", "data": b64})
                     }
-                    crate::app::SshEvent::Disconnected(reason) =>
-                        format!(r#"{{"session":"{}","type":"disconnected","reason":"{}"}}"#, sid,
-                            reason.as_deref().unwrap_or("Connection closed").replace('"', "\\\"")),
-                    crate::app::SshEvent::Error(e) =>
-                        format!(r#"{{"session":"{}","type":"error","message":"{}"}}"#, sid, e.replace('"', "\\\"")),
+                    crate::app::SshEvent::Disconnected(reason) => json!({
+                        "session": sid, "type": "disconnected",
+                        "reason": reason.as_deref().unwrap_or("Connection closed"),
+                    }),
+                    crate::app::SshEvent::Error(e) => json!({"session": sid, "type": "error", "message": e}),
                     crate::app::SshEvent::HostKeyVerify { hostname, key_type, fingerprint, status, response_tx } => {
                         // Store the response channel so respond_host_key() can use it
                         if let Some(session) = i.sessions.get_mut(sid) {
                             session.host_key_response_tx = Some(response_tx.clone());
                         }
                         let st = match status { crate::app::HostKeyStatus::New => "new", crate::app::HostKeyStatus::Changed{..} => "changed" };
-                        format!(r#"{{"session":"{}","type":"host_key_verify","hostname":"{}","key_type":"{}","fingerprint":"{}","status":"{}"}}"#,
-                            sid, hostname.replace('"', "\\\""), key_type, fingerprint, st)
+                        json!({
+                            "session": sid, "type": "host_key_verify", "hostname": hostname,
+                            "key_type": key_type, "fingerprint": fingerprint, "status": st,
+                        })
                     }
                     crate::app::SshEvent::TunnelEstablished(id) =>
-                        format!(r#"{{"session":"{}","type":"tunnel_established","tunnel_id":"{}"}}"#, sid, id),
+                        json!({"session": sid, "type": "tunnel_established", "tunnel_id": id.to_string()}),
                     crate::app::SshEvent::TunnelFailed(id, e) =>
-                        format!(r#"{{"session":"{}","type":"tunnel_failed","tunnel_id":"{}","error":"{}"}}"#, sid, id, e.replace('"', "\\\"")),
+                        json!({"session": sid, "type": "tunnel_failed", "tunnel_id": id.to_string(), "error": e}),
                 };
-                events.push(json);
+                events.push(v);
             }
 
-            // Process SFTP events
             for event in sftp_events {
-                let json = match &event {
-                    crate::ssh::sftp::SftpEvent::Connected =>
-                        format!(r#"{{"session":"{}","type":"sftp_connected"}}"#, sid),
-                    crate::ssh::sftp::SftpEvent::DirListing { path, entries } => {
-                        let ej: Vec<String> = entries.iter().map(|e|
-                            format!(r#"{{"name":"{}","is_dir":{},"size":{}}}"#, e.name.replace('"', "\\\""), e.is_dir, e.size)
-                        ).collect();
-                        format!(r#"{{"session":"{}","type":"sftp_dir_listing","path":"{}","entries":[{}]}}"#,
-                            sid, path.replace('"', "\\\""), ej.join(","))
+                let v = match &event {
+                    SftpEvent::Connected { home } =>
+                        json!({"session": sid, "type": "sftp_connected", "home": home}),
+                    SftpEvent::DirListing { path, entries } => {
+                        let ej: Vec<Value> = entries.iter().map(|e| json!({
+                            "name": e.name, "is_dir": e.is_dir, "is_link": e.is_link,
+                            "size": e.size, "mtime": e.modified, "perms": e.permissions,
+                            "owner": e.owner,
+                        })).collect();
+                        json!({"session": sid, "type": "sftp_dir_listing", "path": path, "entries": ej})
                     }
-                    crate::ssh::sftp::SftpEvent::TransferProgress { bytes, total, .. } =>
-                        format!(r#"{{"session":"{}","type":"sftp_progress","bytes":{},"total":{}}}"#, sid, bytes, total),
-                    crate::ssh::sftp::SftpEvent::TransferComplete { name } =>
-                        format!(r#"{{"session":"{}","type":"sftp_complete","name":"{}"}}"#, sid, name.replace('"', "\\\"")),
-                    crate::ssh::sftp::SftpEvent::TransferConflict { path, direction, is_dir, response_tx } => {
-                        // Store the response channel so respond_sftp_conflict() can use it.
-                        // The backend awaits the reply before proceeding, so we only ever
-                        // have one conflict outstanding per session at a time.
+                    SftpEvent::ListFailed { path, message } =>
+                        json!({"session": sid, "type": "sftp_list_failed", "path": path, "message": message}),
+                    SftpEvent::Log { level, message } =>
+                        json!({"session": sid, "type": "sftp_log", "level": level.as_str(), "message": message}),
+                    SftpEvent::OpDone { op } =>
+                        json!({"session": sid, "type": "sftp_op_done", "op": op}),
+                    SftpEvent::BatchQueued { batch_id, direction, files, total_bytes } => {
+                        let fj: Vec<Value> = files.iter().map(|f| json!({
+                            "local": f.local, "remote": f.remote, "size": f.size,
+                        })).collect();
+                        json!({
+                            "session": sid, "type": "sftp_batch_queued", "batch": batch_id,
+                            "direction": direction.as_str(), "files": fj, "total": total_bytes,
+                        })
+                    }
+                    SftpEvent::FileStarted { batch_id, index } =>
+                        json!({"session": sid, "type": "sftp_file_started", "batch": batch_id, "index": index}),
+                    SftpEvent::Progress { batch_id, index, bytes, total, batch_bytes, batch_total } => json!({
+                        "session": sid, "type": "sftp_progress", "batch": batch_id, "index": index,
+                        "bytes": bytes, "total": total, "batch_bytes": batch_bytes, "batch_total": batch_total,
+                    }),
+                    SftpEvent::FileFinished { batch_id, index, outcome } => {
+                        let (status, message) = match outcome {
+                            FileOutcome::Done => ("done", String::new()),
+                            FileOutcome::Skipped(m) => ("skipped", m.clone()),
+                            FileOutcome::Failed(m) => ("failed", m.clone()),
+                            FileOutcome::Cancelled => ("cancelled", String::new()),
+                        };
+                        json!({
+                            "session": sid, "type": "sftp_file_finished", "batch": batch_id,
+                            "index": index, "status": status, "message": message,
+                        })
+                    }
+                    SftpEvent::BatchFinished { batch_id, direction, succeeded, failed, skipped, cancelled, bytes, elapsed_ms } => json!({
+                        "session": sid, "type": "sftp_batch_finished", "batch": batch_id,
+                        "direction": direction.as_str(), "succeeded": succeeded, "failed": failed,
+                        "skipped": skipped, "cancelled": cancelled, "bytes": bytes, "elapsed_ms": elapsed_ms,
+                    }),
+                    SftpEvent::TransferConflict {
+                        direction, source, target, source_size, source_mtime,
+                        target_size, target_mtime, response_tx,
+                    } => {
+                        // The worker awaits the reply before continuing, so at
+                        // most one conflict is outstanding per session.
                         if let Some(session) = i.sessions.get_mut(sid) {
                             session.sftp_conflict_response_tx = Some(response_tx.clone());
                         }
-                        let d = match direction { crate::ssh::sftp::SftpConflictDirection::Upload => "upload", crate::ssh::sftp::SftpConflictDirection::Download => "download" };
-                        format!(r#"{{"session":"{}","type":"sftp_conflict","path":"{}","direction":"{}","is_dir":{}}}"#,
-                            sid, path.replace('"', "\\\""), d, is_dir)
+                        json!({
+                            "session": sid, "type": "sftp_conflict", "direction": direction.as_str(),
+                            "source": source, "target": target,
+                            "source_size": source_size, "source_mtime": source_mtime,
+                            "target_size": target_size, "target_mtime": target_mtime,
+                        })
                     }
-                    crate::ssh::sftp::SftpEvent::Error(e) =>
-                        format!(r#"{{"session":"{}","type":"sftp_error","message":"{}"}}"#, sid, e.replace('"', "\\\"")),
-                    crate::ssh::sftp::SftpEvent::Disconnected =>
-                        format!(r#"{{"session":"{}","type":"sftp_disconnected"}}"#, sid),
+                    SftpEvent::Error(e) =>
+                        json!({"session": sid, "type": "sftp_error", "message": e}),
+                    SftpEvent::Disconnected =>
+                        json!({"session": sid, "type": "sftp_disconnected"}),
                 };
-                events.push(json);
+                events.push(v);
             }
         }
-        if events.is_empty() { QString::from("") }
-        else { QString::from(&format!("[{}]", events.join(","))[..]) }
+        if events.is_empty() {
+            QString::from("")
+        } else {
+            QString::from(&Value::Array(events).to_string()[..])
+        }
     }
 
     fn get_pty_master_fd(self: Pin<&mut Self>, session_id: &QString) -> i32 {
@@ -743,35 +800,69 @@ impl ffi::AppController {
     }
 
     fn send_sftp_command(self: Pin<&mut Self>, session_id: &QString, command_json: &QString) {
+        use crate::ssh::sftp::{SftpCommand, TransferDirection, TransferItem};
+
         let sid = session_id.to_string();
         let cmd_str = command_json.to_string();
         let i = self.rust().inner.lock().unwrap();
-        if let Some(session) = i.sessions.get(&sid) {
-            if let Some(ref tx) = session.sftp_cmd_tx {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cmd_str) {
-                    let cmd_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    let cmd = match cmd_type {
-                        "list_dir" => Some(crate::ssh::sftp::SftpCommand::ListDir(val.get("path").and_then(|v| v.as_str()).unwrap_or(".").to_string())),
-                        "mkdir" => Some(crate::ssh::sftp::SftpCommand::MkDir(val.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string())),
-                        "remove" => Some(crate::ssh::sftp::SftpCommand::Remove(val.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string())),
-                        "rename" => Some(crate::ssh::sftp::SftpCommand::Rename {
-                            from: val.get("from").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            to: val.get("to").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        }),
-                        "upload" => Some(crate::ssh::sftp::SftpCommand::Upload {
-                            local: std::path::PathBuf::from(val.get("local").and_then(|v| v.as_str()).unwrap_or("")),
-                            remote: val.get("remote").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        }),
-                        "download" => Some(crate::ssh::sftp::SftpCommand::Download {
-                            remote: val.get("remote").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            local: std::path::PathBuf::from(val.get("local").and_then(|v| v.as_str()).unwrap_or("")),
-                        }),
-                        "disconnect" => Some(crate::ssh::sftp::SftpCommand::Disconnect),
-                        _ => None,
-                    };
-                    if let Some(c) = cmd { let _ = tx.try_send(c); }
+        let Some(session) = i.sessions.get(&sid) else { return };
+        let Some(ref tx) = session.sftp_cmd_tx else { return };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&cmd_str) else { return };
+
+        let str_field = |key: &str| val.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let cmd = match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "list_dir" => {
+                let p = str_field("path");
+                Some(SftpCommand::ListDir(if p.is_empty() { ".".into() } else { p }))
+            }
+            "mkdir" => Some(SftpCommand::MkDir(str_field("path"))),
+            "remove" => {
+                let mut paths: Vec<String> = val.get("paths").and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|p| p.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let single = str_field("path");
+                if !single.is_empty() { paths.push(single); }
+                paths.retain(|p| !p.is_empty() && p != "/");
+                if paths.is_empty() { None } else { Some(SftpCommand::Remove(paths)) }
+            }
+            "rename" => Some(SftpCommand::Rename { from: str_field("from"), to: str_field("to") }),
+            t @ ("upload" | "download") => {
+                let direction = if t == "upload" { TransferDirection::Upload } else { TransferDirection::Download };
+                let mut items: Vec<TransferItem> = val.get("items").and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|it| {
+                        let local = it.get("local")?.as_str()?;
+                        let remote = it.get("remote")?.as_str()?;
+                        Some(TransferItem { local: std::path::PathBuf::from(local), remote: remote.to_string() })
+                    }).collect())
+                    .unwrap_or_default();
+                // Single-item form: {"local": ..., "remote": ...}
+                let (l, r) = (str_field("local"), str_field("remote"));
+                if !l.is_empty() && !r.is_empty() {
+                    items.push(TransferItem { local: std::path::PathBuf::from(l), remote: r });
+                }
+                items.retain(|it| !it.local.as_os_str().is_empty() && !it.remote.is_empty());
+                match (&session.sftp_control, items.is_empty()) {
+                    (Some(control), false) => Some(SftpCommand::Transfer {
+                        batch_id: control.new_batch_id(), direction, items,
+                    }),
+                    _ => None,
                 }
             }
+            "cancel" => {
+                if let Some(control) = &session.sftp_control { control.cancel_all(); }
+                None
+            }
+            "disconnect" => Some(SftpCommand::Disconnect),
+            _ => None,
+        };
+        if let Some(c) = cmd { let _ = tx.try_send(c); }
+    }
+
+    fn cancel_sftp_transfers(self: Pin<&mut Self>, session_id: &QString) {
+        let sid = session_id.to_string();
+        let i = self.rust().inner.lock().unwrap();
+        if let Some(control) = i.sessions.get(&sid).and_then(|s| s.sftp_control.as_ref()) {
+            control.cancel_all();
         }
     }
 
@@ -786,23 +877,25 @@ impl ffi::AppController {
     fn respond_sftp_conflict(
         self: Pin<&mut Self>,
         session_id: &QString,
-        replace: bool,
+        choice: i32,
         apply_to_all: bool,
     ) {
+        use crate::ssh::sftp::{SftpConflictDecision, SftpConflictResponse};
         let sid = session_id.to_string();
         let mut i = self.rust().inner.lock().unwrap();
         if let Some(session) = i.sessions.get_mut(&sid) {
             // Take the channel — each conflict gets exactly one response.
             if let Some(tx) = session.sftp_conflict_response_tx.take() {
-                let decision = if replace {
-                    crate::ssh::sftp::SftpConflictDecision::ReplaceWithIncoming
-                } else {
-                    crate::ssh::sftp::SftpConflictDecision::KeepExisting
+                let decision = match choice {
+                    1 => SftpConflictDecision::Overwrite,
+                    2 => SftpConflictDecision::OverwriteIfNewer,
+                    3 => SftpConflictDecision::Cancel,
+                    _ => SftpConflictDecision::Skip,
                 };
-                let _ = tx.try_send(crate::ssh::sftp::SftpConflictResponse {
-                    decision,
-                    apply_to_all,
-                });
+                if decision == SftpConflictDecision::Cancel {
+                    if let Some(control) = &session.sftp_control { control.cancel_all(); }
+                }
+                let _ = tx.try_send(SftpConflictResponse { decision, apply_to_all });
             }
         }
     }

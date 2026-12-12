@@ -93,16 +93,38 @@ const MAIN_WINDOW_H: &str = r#"
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QSpinBox>
+#include <QToolButton>
+#include <QPlainTextEdit>
+#include <QProgressBar>
+#include <QShortcut>
+#include <QKeySequence>
+#include <QMimeDatabase>
+#include <QMimeType>
+#include <QMimeData>
+#include <QUrl>
+#include <QDateTime>
+#include <QElapsedTimer>
+#include <QSet>
+#include <QHash>
+#include <QFontDatabase>
+#include <QRadioButton>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <functional>
+#include <memory>
 
 class QTermWidget;
 
 #include "src/ui/bridge.cxxqt.h"
 
 // ─── SFTP Tab Widget ──────────────────────────────────────
-// Dual-pane file browser: left = local filesystem, right = remote SSH.
+// Dual-pane file manager in the style of classic FTP clients:
+//   * local site on the left, remote site on the right
+//   * a status / queue / failed / successful area underneath
+//   * a progress strip at the bottom with a cancel button
 // All remote ops go through AppController::send_sftp_command (JSON).
-// Event updates (dir listings, transfer progress) are pushed in from
-// MainWindow::onPollEvents via handleSftpEvent().
+// Events arrive from MainWindow::onPollEvents via handleSftpEvent().
 class SftpTab : public QWidget {
 public:
     SftpTab(AppController *controller, const QString &sessionId, QWidget *parent = nullptr);
@@ -111,64 +133,116 @@ public:
     // for this session. `type` is the event type minus the "sftp_" prefix.
     void handleSftpEvent(const QString &type, const QJsonObject &event);
 
+    bool hasActiveTransfers() const { return m_activeBatches > 0; }
+
+protected:
+    bool eventFilter(QObject *obj, QEvent *event) override;
+
 private:
-    // UI build helpers
+    struct Entry {
+        QString name;
+        bool isDir;
+    };
+
+    // UI construction
     QWidget *buildPane(bool isLocal);
+    QWidget *buildBottomArea();
+    QTreeWidget *makeTransferList(bool withReason);
+
+    // Listing
     void rebuildLocalList();
     void populateRemoteList(const QString &path, const QJsonArray &entries);
-    void updateButtons();
-    void setStatus(const QString &msg);
-    void setTransfer(const QString &msg);
+    void updateSummary(bool isLocal);
+    void updateActions();
+    void updateTabTitles();
+    QList<Entry> selectedEntries(QTreeWidget *tree) const;
 
-    // Actions
-    void navLocalUp();
-    void navLocalHome();
-    void navLocalRefresh();
+    // Logging / status
+    void appendLog(const QString &level, const QString &msg);
+    void setStatus(const QString &msg);
+
+    // Navigation
     void navLocalTo(const QString &path);
-    void navRemoteUp();
-    void navRemoteHome();
-    void navRemoteRefresh();
+    void navLocalUp();
     void navRemoteTo(const QString &path);
+    void navRemoteUp();
+    void refreshRemote();
     void activateLocal(QTreeWidgetItem *item);
     void activateRemote(QTreeWidgetItem *item);
-    void doUpload();
-    void doDownload();
+
+    // Transfers
+    void uploadSelected(const QString &remoteDir);
+    void downloadSelected(const QString &localDir);
+    void uploadLocalPaths(const QStringList &paths, const QString &remoteDir);
+    void downloadRemotePaths(const QStringList &paths, const QString &localDir);
+    void retryFailed();
+    void cancelTransfers();
+    void showConflictDialog(const QJsonObject &event);
+    void resetProgress();
+
+    // File operations
     void doDeleteLocal();
     void doDeleteRemote();
     void doNewFolderLocal();
     void doNewFolderRemote();
     void doRenameLocal();
     void doRenameRemote();
+    void showLocalMenu(const QPoint &pos);
+    void showRemoteMenu(const QPoint &pos);
 
     // Helpers
     void sendCmd(const QJsonObject &obj);
-    static QStringList selectedNames(QTreeWidget *tree);
     static QString remoteJoin(const QString &base, const QString &name);
     static QString remoteParent(const QString &path);
+    static QString remoteBaseName(const QString &path);
     static QString formatSize(qint64 bytes);
     static bool removeLocalRecursive(const QString &path);
 
     AppController *m_controller;
     QString m_sessionId;
     bool m_connected;
+    bool m_showHidden;
 
     QString m_localPath;
     QString m_remotePath;
+    QString m_remoteHome;
+    QJsonArray m_remoteEntries;
 
+    // Panes
     QTreeWidget *m_localTree;
     QTreeWidget *m_remoteTree;
     QLineEdit *m_localPathEdit;
     QLineEdit *m_remotePathEdit;
-    QLabel *m_localCount;
-    QLabel *m_remoteCount;
+    QLabel *m_localSummary;
+    QLabel *m_remoteSummary;
+    QWidget *m_remotePane;
+
+    // Toolbar
+    QToolButton *m_uploadBtn;
+    QToolButton *m_downloadBtn;
+    QToolButton *m_cancelBtn;
     QLabel *m_statusLabel;
-    QLabel *m_transferLabel;
-    QPushButton *m_uploadBtn;
-    QPushButton *m_downloadBtn;
-    QPushButton *m_deleteLocalBtn;
-    QPushButton *m_deleteRemoteBtn;
-    QPushButton *m_renameLocalBtn;
-    QPushButton *m_renameRemoteBtn;
+
+    // Bottom area
+    QTabWidget *m_bottomTabs;
+    QPlainTextEdit *m_log;
+    QTreeWidget *m_queueTree;
+    QTreeWidget *m_failedTree;
+    QTreeWidget *m_doneTree;
+    QHash<QString, QTreeWidgetItem *> m_queueItems; // "batch:index" -> row
+    QHash<qint64, QString> m_batchDirection;
+    int m_activeBatches;
+    QElapsedTimer m_clock;
+
+    // Progress strip
+    QLabel *m_currentLabel;
+    QProgressBar *m_fileBar;
+    QProgressBar *m_totalBar;
+    QLabel *m_rateLabel;
+    double m_rate;
+    qint64 m_rateBatch;
+    qint64 m_rateSampleMs;
+    qint64 m_rateSampleBytes;
 };
 
 class MainWindow : public QMainWindow {
@@ -242,6 +316,142 @@ static const char *APP_STYLESHEET = "";
 
 // ─────────────────────────── SftpTab ───────────────────────────
 
+namespace {
+
+enum FileRoles {
+    NameRole = Qt::UserRole,
+    IsDirRole,
+    SizeRole,
+    MtimeRole,
+    IsParentRole,
+};
+
+enum FileColumns { ColName = 0, ColSize, ColType, ColModified, ColPerms, ColOwner };
+enum TransferColumns { TColDirection = 0, TColLocal, TColRemote, TColSize, TColStatus };
+
+// Tree row that keeps ".." on top and folders before files whatever the
+// sort column/order, like a classic FTP client.
+class FileItem : public QTreeWidgetItem {
+public:
+    using QTreeWidgetItem::QTreeWidgetItem;
+
+    bool operator<(const QTreeWidgetItem &other) const override
+    {
+        QTreeWidget *tw = treeWidget();
+        bool asc = !tw || tw->header()->sortIndicatorOrder() == Qt::AscendingOrder;
+        int col = tw ? tw->sortColumn() : 0;
+
+        bool aParent = data(0, IsParentRole).toBool();
+        bool bParent = other.data(0, IsParentRole).toBool();
+        if (aParent != bParent) return asc ? aParent : bParent;
+
+        bool aDir = data(0, IsDirRole).toBool();
+        bool bDir = other.data(0, IsDirRole).toBool();
+        if (aDir != bDir) return asc ? aDir : bDir;
+
+        if (col == ColSize) {
+            qint64 a = data(0, SizeRole).toLongLong();
+            qint64 b = other.data(0, SizeRole).toLongLong();
+            if (a != b) return a < b;
+        } else if (col == ColModified) {
+            qint64 a = data(0, MtimeRole).toLongLong();
+            qint64 b = other.data(0, MtimeRole).toLongLong();
+            if (a != b) return a < b;
+        } else if (col != ColName) {
+            int c = QString::localeAwareCompare(text(col), other.text(col));
+            if (c != 0) return c < 0;
+        }
+        return QString::localeAwareCompare(
+                   data(0, NameRole).toString().toLower(),
+                   other.data(0, NameRole).toString().toLower()) < 0;
+    }
+};
+
+QIcon themedIcon(const char *name, QStyle::StandardPixmap fallback)
+{
+    return QIcon::fromTheme(QString::fromLatin1(name), qApp->style()->standardIcon(fallback));
+}
+
+struct TypeInfo {
+    QIcon icon;
+    QString description;
+};
+
+// Icon + human readable type for a file name, cached by suffix.
+TypeInfo typeInfoFor(const QString &fileName)
+{
+    static QHash<QString, TypeInfo> cache;
+    static QMimeDatabase db;
+    QString suffix = QFileInfo(fileName).suffix().toLower();
+    auto it = cache.constFind(suffix);
+    if (it != cache.constEnd()) return it.value();
+
+    QMimeType mime = db.mimeTypeForFile(fileName, QMimeDatabase::MatchExtension);
+    QIcon fallback = qApp->style()->standardIcon(QStyle::SP_FileIcon);
+    TypeInfo info;
+    info.icon = QIcon::fromTheme(mime.iconName(), QIcon::fromTheme(mime.genericIconName(), fallback));
+    bool dotfile = fileName.startsWith(QLatin1Char('.')) && !fileName.mid(1).contains(QLatin1Char('.'));
+    if (suffix.isEmpty() || dotfile)
+        info.description = QStringLiteral("File");
+    else if (mime.isDefault() || mime.comment().isEmpty())
+        info.description = suffix.toUpper() + QStringLiteral(" file");
+    else
+        info.description = mime.comment();
+    cache.insert(suffix, info);
+    return info;
+}
+
+// File names may legally contain newlines; show them as a visible symbol
+// instead of letting the row cut the name off.
+QString displayName(const QString &name)
+{
+    QString d = name;
+    d.replace(QLatin1Char('\n'), QChar(0x21B5));
+    d.replace(QLatin1Char('\r'), QChar(0x21B5));
+    return d;
+}
+
+QString formatTime(qint64 secs)
+{
+    if (secs <= 0) return QString();
+    return QDateTime::fromSecsSinceEpoch(secs).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+}
+
+QString formatDuration(qint64 secs)
+{
+    if (secs < 0) secs = 0;
+    return QString::asprintf("%02lld:%02lld:%02lld", secs / 3600, (secs / 60) % 60, secs % 60);
+}
+
+QString batchKey(qint64 batch, int index)
+{
+    return QString::number(batch) + QLatin1Char(':') + QString::number(index);
+}
+
+void prepareContextSelection(QTreeWidget *tree, const QPoint &pos)
+{
+    if (!tree) return;
+    auto *item = tree->itemAt(pos);
+    if (!item) {
+        tree->clearSelection();
+        return;
+    }
+    if (!item->isSelected()) {
+        tree->clearSelection();
+        item->setSelected(true);
+        tree->setCurrentItem(item);
+    }
+}
+
+void addShortcut(QWidget *target, const QKeySequence &seq, const std::function<void()> &fn)
+{
+    auto *sc = new QShortcut(seq, target);
+    sc->setContext(Qt::WidgetWithChildrenShortcut);
+    QObject::connect(sc, &QShortcut::activated, target, fn);
+}
+
+} // namespace
+
 static QString humanSize(qint64 b) {
     if (b < 1024) return QString::number(b) + " B";
     double kb = b / 1024.0;
@@ -253,18 +463,6 @@ static QString humanSize(qint64 b) {
 }
 
 QString SftpTab::formatSize(qint64 b) { return humanSize(b); }
-
-static void prepareContextSelection(QTreeWidget *tree, const QPoint &pos)
-{
-    if (!tree) return;
-    auto *item = tree->itemAt(pos);
-    if (!item) return;
-    if (!item->isSelected()) {
-        tree->clearSelection();
-        item->setSelected(true);
-        tree->setCurrentItem(item);
-    }
-}
 
 QString SftpTab::remoteJoin(const QString &base, const QString &name)
 {
@@ -285,10 +483,18 @@ QString SftpTab::remoteParent(const QString &path)
     return trimmed.left(pos);
 }
 
+QString SftpTab::remoteBaseName(const QString &path)
+{
+    QString trimmed = path;
+    while (trimmed.endsWith('/') && trimmed.size() > 1) trimmed.chop(1);
+    int pos = trimmed.lastIndexOf('/');
+    return pos < 0 ? trimmed : trimmed.mid(pos + 1);
+}
+
 bool SftpTab::removeLocalRecursive(const QString &path)
 {
     QFileInfo info(path);
-    if (!info.exists()) return true;
+    if (!info.exists() && !info.isSymLink()) return true;
     if (info.isDir() && !info.isSymLink()) {
         QDir d(path);
         return d.removeRecursively();
@@ -301,316 +507,543 @@ SftpTab::SftpTab(AppController *controller, const QString &sessionId, QWidget *p
     , m_controller(controller)
     , m_sessionId(sessionId)
     , m_connected(false)
+    , m_showHidden(true)
     , m_localPath(QDir::homePath())
     , m_remotePath(".")
     , m_localTree(nullptr)
     , m_remoteTree(nullptr)
     , m_localPathEdit(nullptr)
     , m_remotePathEdit(nullptr)
-    , m_localCount(nullptr)
-    , m_remoteCount(nullptr)
-    , m_statusLabel(nullptr)
-    , m_transferLabel(nullptr)
+    , m_localSummary(nullptr)
+    , m_remoteSummary(nullptr)
+    , m_remotePane(nullptr)
     , m_uploadBtn(nullptr)
     , m_downloadBtn(nullptr)
-    , m_deleteLocalBtn(nullptr)
-    , m_deleteRemoteBtn(nullptr)
-    , m_renameLocalBtn(nullptr)
-    , m_renameRemoteBtn(nullptr)
+    , m_cancelBtn(nullptr)
+    , m_statusLabel(nullptr)
+    , m_bottomTabs(nullptr)
+    , m_log(nullptr)
+    , m_queueTree(nullptr)
+    , m_failedTree(nullptr)
+    , m_doneTree(nullptr)
+    , m_activeBatches(0)
+    , m_currentLabel(nullptr)
+    , m_fileBar(nullptr)
+    , m_totalBar(nullptr)
+    , m_rateLabel(nullptr)
+    , m_rate(0.0)
+    , m_rateBatch(-1)
+    , m_rateSampleMs(0)
+    , m_rateSampleBytes(0)
 {
+    m_clock.start();
+
     auto *outer = new QVBoxLayout(this);
-    outer->setContentsMargins(8, 8, 8, 8);
-    outer->setSpacing(6);
+    outer->setContentsMargins(6, 6, 6, 6);
+    outer->setSpacing(4);
 
-    // ── Top toolbar: status + transfer indicator + transfer action buttons
-    auto *top = new QHBoxLayout();
-    top->setSpacing(8);
+    // ── Toolbar
+    auto *toolbar = new QHBoxLayout();
+    toolbar->setSpacing(4);
+    auto makeToolButton = [this](const QString &text, const QIcon &icon, const QString &tip) {
+        auto *b = new QToolButton(this);
+        b->setText(text);
+        b->setIcon(icon);
+        b->setToolTip(tip);
+        b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        b->setAutoRaise(true);
+        return b;
+    };
+    m_uploadBtn = makeToolButton("Upload", themedIcon("go-next", QStyle::SP_ArrowRight),
+        "Upload the selected local files and folders to the current remote folder");
+    m_downloadBtn = makeToolButton("Download", themedIcon("go-previous", QStyle::SP_ArrowLeft),
+        "Download the selected remote files and folders to the current local folder");
+    m_cancelBtn = makeToolButton("Cancel transfers", themedIcon("process-stop", QStyle::SP_BrowserStop),
+        "Stop the running transfer and clear the queue");
+    auto *refreshBtn = makeToolButton("Refresh", themedIcon("view-refresh", QStyle::SP_BrowserReload),
+        "Refresh both file lists (F5)");
+    auto *hiddenBox = new QCheckBox("Show hidden files", this);
+    hiddenBox->setChecked(m_showHidden);
+    m_statusLabel = new QLabel("Connecting...", this);
+    m_statusLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 
-    auto *titleLbl = new QLabel("<b>File Transfers</b>");
-    m_statusLabel = new QLabel("Connecting...");
-    m_statusLabel->setEnabled(false);
-    m_transferLabel = new QLabel("Ready for transfers");
-    m_transferLabel->setEnabled(false);
+    toolbar->addWidget(m_uploadBtn);
+    toolbar->addWidget(m_downloadBtn);
+    toolbar->addWidget(m_cancelBtn);
+    toolbar->addSpacing(8);
+    toolbar->addWidget(refreshBtn);
+    toolbar->addSpacing(8);
+    toolbar->addWidget(hiddenBox);
+    toolbar->addWidget(m_statusLabel, 1);
+    outer->addLayout(toolbar);
 
-    m_uploadBtn = new QPushButton("Upload \u25B6");
-    m_downloadBtn = new QPushButton("\u25C0 Download");
-    m_deleteLocalBtn = new QPushButton("Delete Local");
-    m_deleteRemoteBtn = new QPushButton("Delete Remote");
+    // ── Panes over the bottom area
+    auto *vsplit = new QSplitter(Qt::Vertical, this);
+    auto *hsplit = new QSplitter(Qt::Horizontal, vsplit);
+    hsplit->addWidget(buildPane(true));
+    m_remotePane = buildPane(false);
+    hsplit->addWidget(m_remotePane);
+    hsplit->setStretchFactor(0, 1);
+    hsplit->setStretchFactor(1, 1);
+    hsplit->setChildrenCollapsible(false);
+    vsplit->addWidget(hsplit);
+    vsplit->addWidget(buildBottomArea());
+    vsplit->setStretchFactor(0, 3);
+    vsplit->setStretchFactor(1, 1);
+    vsplit->setSizes({560, 220});
+    vsplit->setChildrenCollapsible(false);
+    outer->addWidget(vsplit, 1);
 
-    auto *titleBox = new QVBoxLayout();
-    titleBox->setSpacing(0);
-    titleBox->addWidget(titleLbl);
-    titleBox->addWidget(m_statusLabel);
+    // ── Progress strip
+    auto *progress = new QHBoxLayout();
+    progress->setSpacing(8);
+    m_currentLabel = new QLabel("Idle", this);
+    m_currentLabel->setMinimumWidth(200);
+    m_currentLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_fileBar = new QProgressBar(this);
+    m_fileBar->setRange(0, 1000);
+    m_fileBar->setFormat("File %p%");
+    m_fileBar->setMaximumWidth(220);
+    m_totalBar = new QProgressBar(this);
+    m_totalBar->setRange(0, 1000);
+    m_totalBar->setFormat("Total %p%");
+    m_totalBar->setMaximumWidth(220);
+    m_rateLabel = new QLabel(this);
+    m_rateLabel->setMinimumWidth(160);
+    progress->addWidget(m_currentLabel, 1);
+    progress->addWidget(m_fileBar);
+    progress->addWidget(m_totalBar);
+    progress->addWidget(m_rateLabel);
+    outer->addLayout(progress);
 
-    top->addLayout(titleBox);
-    top->addSpacing(16);
-    top->addWidget(m_transferLabel, 1);
-    top->addWidget(m_uploadBtn);
-    top->addWidget(m_downloadBtn);
-    top->addWidget(m_deleteLocalBtn);
-    top->addWidget(m_deleteRemoteBtn);
-    outer->addLayout(top);
+    connect(m_uploadBtn, &QToolButton::clicked, this, [this]() { uploadSelected(m_remotePath); });
+    connect(m_downloadBtn, &QToolButton::clicked, this, [this]() { downloadSelected(m_localPath); });
+    connect(m_cancelBtn, &QToolButton::clicked, this, [this]() { cancelTransfers(); });
+    connect(refreshBtn, &QToolButton::clicked, this, [this]() { rebuildLocalList(); refreshRemote(); });
+    connect(hiddenBox, &QCheckBox::toggled, this, [this](bool on) {
+        m_showHidden = on;
+        rebuildLocalList();
+        populateRemoteList(m_remotePath, m_remoteEntries);
+    });
+    addShortcut(this, QKeySequence(Qt::Key_F5), [this]() { rebuildLocalList(); refreshRemote(); });
 
-    // ── Dual panes
-    auto *splitter = new QSplitter(Qt::Horizontal, this);
-    splitter->addWidget(buildPane(true));
-    splitter->addWidget(buildPane(false));
-    splitter->setStretchFactor(0, 1);
-    splitter->setStretchFactor(1, 1);
-    outer->addWidget(splitter, 1);
-
-    // ── Wire toolbar buttons
-    connect(m_uploadBtn, &QPushButton::clicked, this, [this]() { doUpload(); });
-    connect(m_downloadBtn, &QPushButton::clicked, this, [this]() { doDownload(); });
-    connect(m_deleteLocalBtn, &QPushButton::clicked, this, [this]() { doDeleteLocal(); });
-    connect(m_deleteRemoteBtn, &QPushButton::clicked, this, [this]() { doDeleteRemote(); });
-
+    resetProgress();
     rebuildLocalList();
-    updateButtons();
+    m_remotePane->setEnabled(false);
+    updateActions();
+    appendLog("info", "Opening SFTP session...");
 }
 
 QWidget *SftpTab::buildPane(bool isLocal)
 {
     auto *w = new QWidget();
     auto *l = new QVBoxLayout(w);
-    l->setContentsMargins(4, 4, 4, 4);
-    l->setSpacing(4);
-
-    auto *titleLbl = new QLabel(isLocal ? "<b>Local</b>" : "<b>Remote</b>");
-    auto *countLbl = new QLabel("0 items");
-    countLbl->setEnabled(false);
-
-    auto *upBtn = new QPushButton("\u2191");
-    auto *homeBtn = new QPushButton("\u2302");
-    auto *refreshBtn = new QPushButton("\u21BB");
-    upBtn->setToolTip("Parent directory");
-    homeBtn->setToolTip("Home");
-    refreshBtn->setToolTip("Refresh");
-    for (auto *b : {upBtn, homeBtn, refreshBtn}) {
-        b->setMinimumWidth(0);
-        b->setFixedWidth(32);
-    }
+    l->setContentsMargins(0, 0, 0, 0);
+    l->setSpacing(3);
 
     auto *header = new QHBoxLayout();
-    header->addWidget(titleLbl);
-    header->addSpacing(8);
-    header->addWidget(countLbl);
-    header->addStretch();
+    header->setSpacing(2);
+    auto *siteLbl = new QLabel(isLocal ? "<b>Local site:</b>" : "<b>Remote site:</b>");
+    auto *pathEdit = new QLineEdit();
+    pathEdit->setClearButtonEnabled(false);
+    auto mk = [w](const QIcon &icon, const QString &tip) {
+        auto *b = new QToolButton(w);
+        b->setIcon(icon);
+        b->setToolTip(tip);
+        b->setAutoRaise(true);
+        return b;
+    };
+    auto *upBtn = mk(themedIcon("go-up", QStyle::SP_FileDialogToParent), "Parent folder (Backspace)");
+    auto *homeBtn = mk(themedIcon("go-home", QStyle::SP_DirHomeIcon), "Home folder");
+    auto *refreshBtn = mk(themedIcon("view-refresh", QStyle::SP_BrowserReload), "Refresh");
+    auto *newDirBtn = mk(themedIcon("folder-new", QStyle::SP_FileDialogNewFolder), "Create folder");
+    header->addWidget(siteLbl);
+    header->addWidget(pathEdit, 1);
     header->addWidget(upBtn);
     header->addWidget(homeBtn);
     header->addWidget(refreshBtn);
+    header->addWidget(newDirBtn);
     l->addLayout(header);
 
-    auto *pathEdit = new QLineEdit();
-    pathEdit->setPlaceholderText(isLocal ? "/home/user" : "/home/user");
-    l->addWidget(pathEdit);
-
-    auto *actionRow = new QHBoxLayout();
-    auto *newFolderBtn = new QPushButton("New Folder");
-    auto *renameBtn = new QPushButton("Rename");
-    actionRow->addWidget(newFolderBtn);
-    actionRow->addWidget(renameBtn);
-    actionRow->addStretch();
-    l->addLayout(actionRow);
-
     auto *tree = new QTreeWidget();
-    tree->setColumnCount(2);
-    tree->setHeaderLabels({"Name", "Size"});
+    QStringList headers = {"Filename", "Filesize", "Filetype", "Last modified"};
+    if (!isLocal) headers << "Permissions" << "Owner/Group";
+    tree->setColumnCount(headers.size());
+    tree->setHeaderLabels(headers);
     tree->setRootIsDecorated(false);
     tree->setAllColumnsShowFocus(true);
     tree->setUniformRowHeights(true);
+    tree->setAlternatingRowColors(true);
     tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
     tree->setContextMenuPolicy(Qt::CustomContextMenu);
-    tree->header()->setStretchLastSection(false);
-    tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    tree->setSortingEnabled(true);
+    tree->sortByColumn(ColName, Qt::AscendingOrder);
+    // Interactive columns with a roomy filename column; the last column
+    // absorbs spare width and a horizontal scrollbar appears when needed.
+    tree->header()->setStretchLastSection(true);
+    tree->header()->setSectionResizeMode(QHeaderView::Interactive);
+    const QFontMetrics fm = tree->fontMetrics();
+    tree->setColumnWidth(ColName, fm.horizontalAdvance(QString(24, QLatin1Char('n'))) + 32);
+    tree->setColumnWidth(ColSize, fm.horizontalAdvance("999.9 MB") + 16);
+    tree->setColumnWidth(ColType, fm.horizontalAdvance("Plain text doc") + 16);
+    tree->setColumnWidth(ColModified, fm.horizontalAdvance("2026-12-12 23:59") + 16);
+    if (!isLocal) {
+        tree->setColumnWidth(ColPerms, fm.horizontalAdvance("drwxr-xr-x") + 16);
+        tree->setColumnWidth(ColOwner, fm.horizontalAdvance("1000 1000") + 16);
+    }
+    // Drag files between the panes; drops are handled in eventFilter().
+    tree->setDragEnabled(true);
+    tree->setDragDropMode(QAbstractItemView::DragDrop);
+    tree->setDefaultDropAction(Qt::CopyAction);
+    tree->viewport()->setAcceptDrops(true);
+    tree->viewport()->installEventFilter(this);
     l->addWidget(tree, 1);
+
+    auto *summary = new QLabel();
+    summary->setEnabled(false);
+    summary->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    l->addWidget(summary);
 
     if (isLocal) {
         m_localTree = tree;
         m_localPathEdit = pathEdit;
-        m_localCount = countLbl;
-        m_renameLocalBtn = renameBtn;
-        pathEdit->setText(m_localPath);
-        connect(upBtn, &QPushButton::clicked, this, [this]() { navLocalUp(); });
-        connect(homeBtn, &QPushButton::clicked, this, [this]() { navLocalHome(); });
-        connect(refreshBtn, &QPushButton::clicked, this, [this]() { navLocalRefresh(); });
-        connect(pathEdit, &QLineEdit::returnPressed, this,
-            [this, pathEdit]() { navLocalTo(pathEdit->text()); });
-        connect(newFolderBtn, &QPushButton::clicked, this, [this]() { doNewFolderLocal(); });
-        connect(renameBtn, &QPushButton::clicked, this, [this]() { doRenameLocal(); });
-        connect(tree, &QTreeWidget::itemActivated, this,
-            [this](QTreeWidgetItem *item, int) { activateLocal(item); });
-        connect(tree, &QTreeWidget::itemSelectionChanged, this, [this]() { updateButtons(); });
-        connect(tree, &QWidget::customContextMenuRequested, this,
-            [this, tree](const QPoint &pos) {
-                prepareContextSelection(tree, pos);
-                auto sel = tree->selectedItems();
-                if (sel.isEmpty()) return;
-
-                QMenu menu(this);
-                auto *uploadAction = menu.addAction("Upload");
-                auto *renameAction = menu.addAction("Rename");
-                auto *deleteAction = menu.addAction("Delete");
-
-                renameAction->setEnabled(sel.size() == 1);
-
-                QAction *chosen = menu.exec(tree->viewport()->mapToGlobal(pos));
-                if (chosen == uploadAction) {
-                    doUpload();
-                } else if (chosen == renameAction) {
-                    doRenameLocal();
-                } else if (chosen == deleteAction) {
-                    doDeleteLocal();
-                }
-            });
+        m_localSummary = summary;
+        connect(upBtn, &QToolButton::clicked, this, [this]() { navLocalUp(); });
+        connect(homeBtn, &QToolButton::clicked, this, [this]() { navLocalTo(QDir::homePath()); });
+        connect(refreshBtn, &QToolButton::clicked, this, [this]() { rebuildLocalList(); });
+        connect(newDirBtn, &QToolButton::clicked, this, [this]() { doNewFolderLocal(); });
+        connect(pathEdit, &QLineEdit::returnPressed, this, [this, pathEdit]() { navLocalTo(pathEdit->text()); });
+        connect(tree, &QTreeWidget::itemActivated, this, [this](QTreeWidgetItem *item, int) { activateLocal(item); });
+        connect(tree, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) { showLocalMenu(pos); });
+        addShortcut(tree, QKeySequence(Qt::Key_Backspace), [this]() { navLocalUp(); });
+        addShortcut(tree, QKeySequence::Delete, [this]() { doDeleteLocal(); });
+        addShortcut(tree, QKeySequence(Qt::Key_F2), [this]() { doRenameLocal(); });
     } else {
         m_remoteTree = tree;
         m_remotePathEdit = pathEdit;
-        m_remoteCount = countLbl;
-        m_renameRemoteBtn = renameBtn;
-        pathEdit->setText(m_remotePath);
-        connect(upBtn, &QPushButton::clicked, this, [this]() { navRemoteUp(); });
-        connect(homeBtn, &QPushButton::clicked, this, [this]() { navRemoteHome(); });
-        connect(refreshBtn, &QPushButton::clicked, this, [this]() { navRemoteRefresh(); });
-        connect(pathEdit, &QLineEdit::returnPressed, this,
-            [this, pathEdit]() { navRemoteTo(pathEdit->text()); });
-        connect(newFolderBtn, &QPushButton::clicked, this, [this]() { doNewFolderRemote(); });
-        connect(renameBtn, &QPushButton::clicked, this, [this]() { doRenameRemote(); });
-        connect(tree, &QTreeWidget::itemActivated, this,
-            [this](QTreeWidgetItem *item, int) { activateRemote(item); });
-        connect(tree, &QTreeWidget::itemSelectionChanged, this, [this]() { updateButtons(); });
-        connect(tree, &QWidget::customContextMenuRequested, this,
-            [this, tree](const QPoint &pos) {
-                prepareContextSelection(tree, pos);
-                auto sel = tree->selectedItems();
-                if (sel.isEmpty()) return;
-
-                QMenu menu(this);
-                auto *downloadAction = menu.addAction("Download");
-                auto *renameAction = menu.addAction("Rename");
-                auto *deleteAction = menu.addAction("Delete");
-
-                downloadAction->setEnabled(m_connected);
-                renameAction->setEnabled(m_connected && sel.size() == 1);
-                deleteAction->setEnabled(m_connected);
-
-                QAction *chosen = menu.exec(tree->viewport()->mapToGlobal(pos));
-                if (chosen == downloadAction) {
-                    doDownload();
-                } else if (chosen == renameAction) {
-                    doRenameRemote();
-                } else if (chosen == deleteAction) {
-                    doDeleteRemote();
-                }
-            });
+        m_remoteSummary = summary;
+        connect(upBtn, &QToolButton::clicked, this, [this]() { navRemoteUp(); });
+        connect(homeBtn, &QToolButton::clicked, this, [this]() { navRemoteTo(m_remoteHome.isEmpty() ? QString(".") : m_remoteHome); });
+        connect(refreshBtn, &QToolButton::clicked, this, [this]() { refreshRemote(); });
+        connect(newDirBtn, &QToolButton::clicked, this, [this]() { doNewFolderRemote(); });
+        connect(pathEdit, &QLineEdit::returnPressed, this, [this, pathEdit]() { navRemoteTo(pathEdit->text()); });
+        connect(tree, &QTreeWidget::itemActivated, this, [this](QTreeWidgetItem *item, int) { activateRemote(item); });
+        connect(tree, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) { showRemoteMenu(pos); });
+        addShortcut(tree, QKeySequence(Qt::Key_Backspace), [this]() { navRemoteUp(); });
+        addShortcut(tree, QKeySequence::Delete, [this]() { doDeleteRemote(); });
+        addShortcut(tree, QKeySequence(Qt::Key_F2), [this]() { doRenameRemote(); });
     }
+    connect(tree, &QTreeWidget::itemSelectionChanged, this, [this, isLocal]() {
+        updateSummary(isLocal);
+        updateActions();
+    });
 
     return w;
 }
 
+QTreeWidget *SftpTab::makeTransferList(bool withReason)
+{
+    auto *tree = new QTreeWidget();
+    QStringList headers = {"Direction", "Local file", "Remote file", "Size", withReason ? "Reason" : "Status"};
+    tree->setColumnCount(headers.size());
+    tree->setHeaderLabels(headers);
+    tree->setRootIsDecorated(false);
+    tree->setUniformRowHeights(true);
+    tree->setAllColumnsShowFocus(true);
+    tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    tree->setContextMenuPolicy(Qt::CustomContextMenu);
+    tree->header()->setStretchLastSection(true);
+    tree->header()->setSectionResizeMode(TColLocal, QHeaderView::Interactive);
+    tree->header()->setSectionResizeMode(TColRemote, QHeaderView::Interactive);
+    tree->setColumnWidth(TColDirection, tree->fontMetrics().horizontalAdvance("\u2190 Download") + 20);
+    tree->setColumnWidth(TColLocal, 320);
+    tree->setColumnWidth(TColRemote, 320);
+    tree->setColumnWidth(TColSize, 80);
+    return tree;
+}
+
+QWidget *SftpTab::buildBottomArea()
+{
+    m_bottomTabs = new QTabWidget();
+    m_bottomTabs->setDocumentMode(true);
+
+    m_log = new QPlainTextEdit();
+    m_log->setReadOnly(true);
+    m_log->setMaximumBlockCount(5000);
+    m_log->setLineWrapMode(QPlainTextEdit::NoWrap);
+    QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    m_log->setFont(mono);
+
+    m_queueTree = makeTransferList(false);
+    m_failedTree = makeTransferList(true);
+    m_doneTree = makeTransferList(false);
+
+    m_bottomTabs->addTab(m_log, "Status");
+    m_bottomTabs->addTab(m_queueTree, "Queued files");
+    m_bottomTabs->addTab(m_failedTree, "Failed transfers");
+    m_bottomTabs->addTab(m_doneTree, "Successful transfers");
+
+    connect(m_failedTree, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        QMenu menu(this);
+        auto *retry = menu.addAction("Retry all failed transfers");
+        auto *clear = menu.addAction("Clear list");
+        retry->setEnabled(m_connected && m_failedTree->topLevelItemCount() > 0);
+        QAction *chosen = menu.exec(m_failedTree->viewport()->mapToGlobal(pos));
+        if (chosen == retry) retryFailed();
+        else if (chosen == clear) { m_failedTree->clear(); updateTabTitles(); }
+    });
+    connect(m_doneTree, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        QMenu menu(this);
+        auto *clear = menu.addAction("Clear list");
+        if (menu.exec(m_doneTree->viewport()->mapToGlobal(pos)) == clear) {
+            m_doneTree->clear();
+            updateTabTitles();
+        }
+    });
+    connect(m_queueTree, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        QMenu menu(this);
+        auto *cancel = menu.addAction("Cancel all transfers");
+        cancel->setEnabled(m_activeBatches > 0);
+        if (menu.exec(m_queueTree->viewport()->mapToGlobal(pos)) == cancel) cancelTransfers();
+    });
+
+    updateTabTitles();
+    return m_bottomTabs;
+}
+
+// ── Listing ──
+
 void SftpTab::rebuildLocalList()
 {
+    QSet<QString> selected;
+    for (const auto &e : selectedEntries(m_localTree)) selected.insert(e.name);
+
+    m_localTree->setSortingEnabled(false);
     m_localTree->clear();
+    m_localPathEdit->setText(m_localPath);
+
     QDir dir(m_localPath);
     if (!dir.exists()) {
-        m_localCount->setText("(not found)");
+        m_localSummary->setText("Folder not found");
+        m_localTree->setSortingEnabled(true);
         return;
     }
-    QFileInfoList entries = dir.entryInfoList(
-        QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden,
-        QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
 
-    for (const QFileInfo &fi : entries) {
-        auto *item = new QTreeWidgetItem();
-        item->setText(0, (fi.isDir() ? QString("\U0001F4C1 ") : QString("\U0001F4C4 ")) + fi.fileName());
-        item->setText(1, fi.isDir() ? QString("--") : humanSize(fi.size()));
-        item->setData(0, Qt::UserRole, fi.fileName());
-        item->setData(0, Qt::UserRole + 1, fi.isDir());
-        m_localTree->addTopLevelItem(item);
+    QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::System;
+    if (m_showHidden) filters |= QDir::Hidden;
+    const QFileInfoList entries = dir.entryInfoList(filters, QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
+
+    QList<QTreeWidgetItem *> rows;
+    if (!dir.isRoot()) {
+        auto *up = new FileItem();
+        up->setText(ColName, "..");
+        up->setIcon(ColName, qApp->style()->standardIcon(QStyle::SP_FileDialogToParent));
+        up->setData(0, NameRole, "..");
+        up->setData(0, IsDirRole, true);
+        up->setData(0, IsParentRole, true);
+        up->setFlags(up->flags() & ~Qt::ItemIsDragEnabled);
+        rows << up;
     }
-    m_localCount->setText(QString::number(entries.size()) + " items");
-    m_localPathEdit->setText(m_localPath);
-    updateButtons();
+
+    QIcon dirIcon = themedIcon("folder", QStyle::SP_DirIcon);
+    QIcon dirLinkIcon = qApp->style()->standardIcon(QStyle::SP_DirLinkIcon);
+    for (const QFileInfo &fi : entries) {
+        auto *item = new FileItem();
+        bool isDir = fi.isDir();
+        item->setText(ColName, displayName(fi.fileName()));
+        item->setData(0, NameRole, fi.fileName());
+        item->setData(0, IsDirRole, isDir);
+        item->setData(0, SizeRole, isDir ? qint64(-1) : fi.size());
+        item->setData(0, MtimeRole, fi.lastModified().toSecsSinceEpoch());
+        item->setText(ColModified, fi.lastModified().toString("yyyy-MM-dd HH:mm"));
+        if (isDir) {
+            item->setIcon(ColName, fi.isSymLink() ? dirLinkIcon : dirIcon);
+            item->setText(ColType, fi.isSymLink() ? "Folder link" : "Folder");
+        } else {
+            TypeInfo t = typeInfoFor(fi.fileName());
+            item->setIcon(ColName, t.icon);
+            item->setText(ColType, t.description);
+            item->setText(ColSize, humanSize(fi.size()));
+            item->setTextAlignment(ColSize, Qt::AlignRight | Qt::AlignVCenter);
+        }
+        rows << item;
+    }
+    m_localTree->addTopLevelItems(rows);
+    for (auto *row : rows) {
+        if (selected.contains(row->data(0, NameRole).toString())) row->setSelected(true);
+    }
+    m_localTree->setSortingEnabled(true);
+    updateSummary(true);
+    updateActions();
 }
 
 void SftpTab::populateRemoteList(const QString &path, const QJsonArray &entries)
 {
+    bool samePath = (path == m_remotePath);
+    QSet<QString> selected;
+    if (samePath) {
+        for (const auto &e : selectedEntries(m_remoteTree)) selected.insert(e.name);
+    }
+
     m_remotePath = path;
+    m_remoteEntries = entries;
+    m_remotePathEdit->setText(m_remotePath);
+
+    m_remoteTree->setSortingEnabled(false);
     m_remoteTree->clear();
 
-    // Sort: dirs first, then files, each alphabetically (case-insensitive)
-    QList<QJsonObject> dirs, files;
+    QList<QTreeWidgetItem *> rows;
+    if (m_remotePath != "/") {
+        auto *up = new FileItem();
+        up->setText(ColName, "..");
+        up->setIcon(ColName, qApp->style()->standardIcon(QStyle::SP_FileDialogToParent));
+        up->setData(0, NameRole, "..");
+        up->setData(0, IsDirRole, true);
+        up->setData(0, IsParentRole, true);
+        up->setFlags(up->flags() & ~Qt::ItemIsDragEnabled);
+        rows << up;
+    }
+
+    QIcon dirIcon = themedIcon("folder", QStyle::SP_DirIcon);
+    QIcon dirLinkIcon = qApp->style()->standardIcon(QStyle::SP_DirLinkIcon);
     for (const auto &v : entries) {
         QJsonObject o = v.toObject();
-        if (o["is_dir"].toBool()) dirs << o; else files << o;
-    }
-    auto cmp = [](const QJsonObject &a, const QJsonObject &b) {
-        return a["name"].toString().toLower() < b["name"].toString().toLower();
-    };
-    std::sort(dirs.begin(), dirs.end(), cmp);
-    std::sort(files.begin(), files.end(), cmp);
-
-    int count = 0;
-    auto addRow = [&](const QJsonObject &o) {
-        bool isDir = o["is_dir"].toBool();
         QString name = o["name"].toString();
+        if (!m_showHidden && name.startsWith('.')) continue;
+        bool isDir = o["is_dir"].toBool();
+        bool isLink = o["is_link"].toBool();
         qint64 size = (qint64)o["size"].toDouble();
-        auto *item = new QTreeWidgetItem();
-        item->setText(0, (isDir ? QString("\U0001F4C1 ") : QString("\U0001F4C4 ")) + name);
-        item->setText(1, isDir ? QString("--") : humanSize(size));
-        item->setData(0, Qt::UserRole, name);
-        item->setData(0, Qt::UserRole + 1, isDir);
-        m_remoteTree->addTopLevelItem(item);
-        count++;
-    };
-    for (const auto &o : dirs) addRow(o);
-    for (const auto &o : files) addRow(o);
+        qint64 mtime = o["mtime"].isNull() ? 0 : (qint64)o["mtime"].toDouble();
 
-    m_remoteCount->setText(QString::number(count) + " items");
-    m_remotePathEdit->setText(m_remotePath);
-    updateButtons();
+        auto *item = new FileItem();
+        item->setText(ColName, displayName(name));
+        item->setData(0, NameRole, name);
+        item->setData(0, IsDirRole, isDir);
+        item->setData(0, SizeRole, isDir ? qint64(-1) : size);
+        item->setData(0, MtimeRole, mtime);
+        item->setText(ColModified, formatTime(mtime));
+        item->setText(ColPerms, o["perms"].toString());
+        item->setText(ColOwner, o["owner"].toString());
+        if (isDir) {
+            item->setIcon(ColName, isLink ? dirLinkIcon : dirIcon);
+            item->setText(ColType, isLink ? "Folder link" : "Folder");
+        } else {
+            TypeInfo t = typeInfoFor(name);
+            item->setIcon(ColName, t.icon);
+            item->setText(ColType, isLink ? "Link" : t.description);
+            item->setText(ColSize, humanSize(size));
+            item->setTextAlignment(ColSize, Qt::AlignRight | Qt::AlignVCenter);
+        }
+        rows << item;
+    }
+    m_remoteTree->addTopLevelItems(rows);
+    for (auto *row : rows) {
+        if (selected.contains(row->data(0, NameRole).toString())) row->setSelected(true);
+    }
+    m_remoteTree->setSortingEnabled(true);
+    updateSummary(false);
+    updateActions();
 }
 
-QStringList SftpTab::selectedNames(QTreeWidget *tree)
+void SftpTab::updateSummary(bool isLocal)
 {
-    QStringList names;
-    if (!tree) return names;
+    QTreeWidget *tree = isLocal ? m_localTree : m_remoteTree;
+    QLabel *label = isLocal ? m_localSummary : m_remoteSummary;
+    if (!tree || !label) return;
 
+    auto sel = tree->selectedItems();
+    bool useSelection = false;
+    for (auto *it : sel) {
+        if (!it->data(0, IsParentRole).toBool()) { useSelection = true; break; }
+    }
+
+    int files = 0, dirs = 0;
+    qint64 bytes = 0;
+    auto count = [&](QTreeWidgetItem *it) {
+        if (it->data(0, IsParentRole).toBool()) return;
+        if (it->data(0, IsDirRole).toBool()) { dirs++; return; }
+        files++;
+        bytes += it->data(0, SizeRole).toLongLong();
+    };
+    if (useSelection) {
+        for (auto *it : sel) count(it);
+    } else {
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) count(tree->topLevelItem(i));
+    }
+
+    QString text = QString("%1%2 %3 and %4 %5. Total size: %6")
+        .arg(useSelection ? "Selected " : "")
+        .arg(files).arg(files == 1 ? "file" : "files")
+        .arg(dirs).arg(dirs == 1 ? "folder" : "folders")
+        .arg(humanSize(bytes));
+    if (!isLocal && !m_connected) text = "Not connected";
+    else if (!useSelection && files == 0 && dirs == 0) text = "Empty folder";
+    label->setText(text);
+}
+
+QList<SftpTab::Entry> SftpTab::selectedEntries(QTreeWidget *tree) const
+{
+    QList<Entry> out;
+    if (!tree) return out;
     auto items = tree->selectedItems();
     std::sort(items.begin(), items.end(), [tree](QTreeWidgetItem *a, QTreeWidgetItem *b) {
         return tree->indexOfTopLevelItem(a) < tree->indexOfTopLevelItem(b);
     });
-
     for (auto *item : items) {
-        if (!item) continue;
-        names << item->data(0, Qt::UserRole).toString();
+        if (!item || item->data(0, IsParentRole).toBool()) continue;
+        out << Entry{item->data(0, NameRole).toString(), item->data(0, IsDirRole).toBool()};
     }
-    return names;
+    return out;
 }
 
-void SftpTab::updateButtons()
+void SftpTab::updateActions()
 {
-    int localCount = m_localTree ? m_localTree->selectedItems().size() : 0;
-    int remoteCount = m_remoteTree ? m_remoteTree->selectedItems().size() : 0;
-    bool localSel = localCount > 0;
-    bool remoteSel = remoteCount > 0;
-    m_uploadBtn->setEnabled(m_connected && localSel);
-    m_downloadBtn->setEnabled(m_connected && remoteSel);
-    m_deleteLocalBtn->setEnabled(localSel);
-    m_deleteRemoteBtn->setEnabled(m_connected && remoteSel);
-    if (m_renameLocalBtn) m_renameLocalBtn->setEnabled(localCount == 1);
-    if (m_renameRemoteBtn) m_renameRemoteBtn->setEnabled(m_connected && remoteCount == 1);
+    bool localSel = !selectedEntries(m_localTree).isEmpty();
+    bool remoteSel = !selectedEntries(m_remoteTree).isEmpty();
+    if (m_uploadBtn) m_uploadBtn->setEnabled(m_connected && localSel);
+    if (m_downloadBtn) m_downloadBtn->setEnabled(m_connected && remoteSel);
+    if (m_cancelBtn) m_cancelBtn->setEnabled(m_activeBatches > 0);
+}
+
+void SftpTab::updateTabTitles()
+{
+    if (!m_bottomTabs) return;
+    int q = m_queueTree->topLevelItemCount();
+    int f = m_failedTree->topLevelItemCount();
+    int d = m_doneTree->topLevelItemCount();
+    m_bottomTabs->setTabText(1, q ? QString("Queued files (%1)").arg(q) : QString("Queued files"));
+    m_bottomTabs->setTabText(2, f ? QString("Failed transfers (%1)").arg(f) : QString("Failed transfers"));
+    m_bottomTabs->setTabText(3, d ? QString("Successful transfers (%1)").arg(d) : QString("Successful transfers"));
+}
+
+// ── Log / status ──
+
+void SftpTab::appendLog(const QString &level, const QString &msg)
+{
+    if (!m_log) return;
+    QColor color = palette().color(QPalette::Text);
+    QString tag = "Status:";
+    if (level == "error") { color = QColor(0xe0, 0x45, 0x3a); tag = "Error:"; }
+    else if (level == "warning") { color = QColor(0xd0, 0x8f, 0x00); tag = "Warning:"; }
+    else if (level == "success") { color = QColor(0x3d, 0xaf, 0x5a); tag = "Status:"; }
+    else if (level == "command") { color = QColor(0x3d, 0x8e, 0xd8); tag = "Command:"; }
+
+    QColor dim = palette().color(QPalette::PlaceholderText);
+    QString html = QString("<span style='color:%1'>%2</span> "
+                           "<span style='color:%3'>%4</span> "
+                           "<span style='color:%3'>%5</span>")
+        .arg(dim.name(),
+             QDateTime::currentDateTime().toString("HH:mm:ss"),
+             color.name(),
+             tag.toHtmlEscaped(),
+             msg.toHtmlEscaped());
+    m_log->appendHtml(html);
 }
 
 void SftpTab::setStatus(const QString &msg)
 {
     if (m_statusLabel) m_statusLabel->setText(msg);
-}
-
-void SftpTab::setTransfer(const QString &msg)
-{
-    if (m_transferLabel) m_transferLabel->setText(msg);
 }
 
 void SftpTab::sendCmd(const QJsonObject &obj)
@@ -619,260 +1052,596 @@ void SftpTab::sendCmd(const QJsonObject &obj)
     m_controller->send_sftp_command(m_sessionId, json);
 }
 
+// ── Events from the backend ──
+
 void SftpTab::handleSftpEvent(const QString &type, const QJsonObject &event)
 {
     if (type == "connected") {
         m_connected = true;
+        m_remoteHome = event["home"].toString();
+        m_remotePane->setEnabled(true);
         setStatus("Connected");
-        // Kick off initial remote listing
-        navRemoteHome();
+        navRemoteTo(m_remoteHome.isEmpty() ? QString(".") : m_remoteHome);
+        updateActions();
     } else if (type == "dir_listing") {
         QString path = event["path"].toString();
-        QJsonArray entries = event["entries"].toArray();
-        populateRemoteList(path, entries);
-        setStatus("Connected — " + path);
+        populateRemoteList(path, event["entries"].toArray());
+        setStatus("Connected");
+    } else if (type == "list_failed") {
+        appendLog("error", event["message"].toString());
+        m_remotePathEdit->setText(m_remotePath);
+    } else if (type == "log") {
+        appendLog(event["level"].toString(), event["message"].toString());
+    } else if (type == "op_done") {
+        refreshRemote();
+    } else if (type == "batch_queued") {
+        qint64 batch = (qint64)event["batch"].toDouble();
+        QString direction = event["direction"].toString();
+        bool up = direction == "upload";
+        QJsonArray files = event["files"].toArray();
+        m_batchDirection[batch] = direction;
+
+        QList<QTreeWidgetItem *> rows;
+        rows.reserve(files.size());
+        for (int i = 0; i < files.size(); ++i) {
+            QJsonObject f = files[i].toObject();
+            auto *row = new QTreeWidgetItem();
+            row->setText(TColDirection, up ? "→ Upload" : "← Download");
+            row->setText(TColLocal, displayName(f["local"].toString()));
+            row->setText(TColRemote, displayName(f["remote"].toString()));
+            row->setData(TColLocal, Qt::UserRole, f["local"].toString());
+            row->setData(TColRemote, Qt::UserRole, f["remote"].toString());
+            row->setText(TColSize, humanSize((qint64)f["size"].toDouble()));
+            row->setText(TColStatus, "Queued");
+            row->setData(0, Qt::UserRole, direction);
+            row->setData(0, Qt::UserRole + 1, (qint64)f["size"].toDouble());
+            m_queueItems.insert(batchKey(batch, i), row);
+            rows << row;
+        }
+        m_queueTree->addTopLevelItems(rows);
+        qint64 total = (qint64)event["total"].toDouble();
+        appendLog("info", QString("Queued %1 file(s), %2 to %3")
+            .arg(files.size()).arg(humanSize(total), up ? "upload" : "download"));
+        updateTabTitles();
+    } else if (type == "file_started") {
+        qint64 batch = (qint64)event["batch"].toDouble();
+        int index = event["index"].toInt();
+        if (auto *row = m_queueItems.value(batchKey(batch, index), nullptr)) {
+            row->setText(TColStatus, "Transferring");
+            bool up = row->data(0, Qt::UserRole).toString() == "upload";
+            QString path = up ? row->text(TColLocal) : row->text(TColRemote);
+            m_currentLabel->setText((up ? "Uploading " : "Downloading ") + QFileInfo(path).fileName());
+            m_currentLabel->setToolTip(row->text(TColLocal) + "\n" + row->text(TColRemote));
+            m_queueTree->scrollToItem(row);
+        }
     } else if (type == "progress") {
+        qint64 batch = (qint64)event["batch"].toDouble();
+        int index = event["index"].toInt();
         qint64 bytes = (qint64)event["bytes"].toDouble();
         qint64 total = (qint64)event["total"].toDouble();
-        if (total > 0) {
-            int pct = (int)((bytes * 100) / total);
-            setTransfer(QString("Transferring: %1 / %2 (%3%)")
-                .arg(humanSize(bytes), humanSize(total)).arg(pct));
-        } else {
-            setTransfer("Transferring: " + humanSize(bytes));
+        qint64 batchBytes = (qint64)event["batch_bytes"].toDouble();
+        qint64 batchTotal = (qint64)event["batch_total"].toDouble();
+        m_fileBar->setValue(total > 0 ? int(bytes * 1000 / total) : 1000);
+        m_totalBar->setValue(batchTotal > 0 ? int(batchBytes * 1000 / batchTotal) : 0);
+
+        // Smoothed transfer rate over ~0.5 s windows (ignores time spent
+        // waiting on a conflict prompt).
+        qint64 now = m_clock.elapsed();
+        if (batch != m_rateBatch || batchBytes < m_rateSampleBytes) {
+            m_rateBatch = batch;
+            m_rate = 0.0;
+            m_rateSampleMs = now;
+            m_rateSampleBytes = batchBytes;
+        } else if (now - m_rateSampleMs >= 500) {
+            double inst = (batchBytes - m_rateSampleBytes) * 1000.0 / (now - m_rateSampleMs);
+            m_rate = m_rate <= 0.0 ? inst : 0.7 * m_rate + 0.3 * inst;
+            m_rateSampleMs = now;
+            m_rateSampleBytes = batchBytes;
         }
-    } else if (type == "complete") {
-        QString name = event["name"].toString();
-        setTransfer("Completed: " + name);
-        // Refresh both sides so the transfer result is visible
-        rebuildLocalList();
-        navRemoteRefresh();
+        if (m_rate > 0.0) {
+            QString rateText = humanSize((qint64)m_rate) + "/s";
+            if (batchTotal > batchBytes)
+                rateText += ", " + formatDuration(qint64((batchTotal - batchBytes) / m_rate)) + " left";
+            m_rateLabel->setText(rateText);
+        }
+        if (auto *row = m_queueItems.value(batchKey(batch, index), nullptr)) {
+            int pct = total > 0 ? int(bytes * 100 / total) : 100;
+            row->setText(TColStatus, QString("%1% (%2)").arg(pct).arg(humanSize(bytes)));
+        }
+    } else if (type == "file_finished") {
+        qint64 batch = (qint64)event["batch"].toDouble();
+        int index = event["index"].toInt();
+        QString status = event["status"].toString();
+        QString message = event["message"].toString();
+        QTreeWidgetItem *row = m_queueItems.take(batchKey(batch, index));
+        if (row) {
+            int pos = m_queueTree->indexOfTopLevelItem(row);
+            if (pos >= 0) m_queueTree->takeTopLevelItem(pos);
+            if (status == "done") {
+                row->setText(TColStatus, "Done");
+                m_doneTree->addTopLevelItem(row);
+            } else if (status == "failed") {
+                row->setText(TColStatus, message);
+                row->setToolTip(TColStatus, message);
+                m_failedTree->addTopLevelItem(row);
+            } else if (status == "skipped") {
+                appendLog("info", "Skipped existing " +
+                    (row->data(0, Qt::UserRole).toString() == "upload" ? row->text(TColRemote) : row->text(TColLocal)));
+                delete row;
+            } else {
+                delete row;
+            }
+        }
+        updateTabTitles();
+    } else if (type == "batch_finished") {
+        qint64 batch = (qint64)event["batch"].toDouble();
+        // Remove any rows of this batch that never reported (safety net).
+        const QString prefix = QString::number(batch) + QLatin1Char(':');
+        for (auto it = m_queueItems.begin(); it != m_queueItems.end();) {
+            if (it.key().startsWith(prefix)) {
+                delete it.value();
+                it = m_queueItems.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        bool up = event["direction"].toString() == "upload";
+        qint64 bytes = (qint64)event["bytes"].toDouble();
+        qint64 ms = (qint64)event["elapsed_ms"].toDouble();
+        int failed = event["failed"].toInt();
+        if (failed > 0) m_bottomTabs->setCurrentWidget(m_failedTree);
+        QString avg = ms > 0 ? humanSize(qint64(bytes * 1000.0 / ms)) + "/s" : QString("-");
+        appendLog(failed > 0 || event["cancelled"].toBool() ? "warning" : "success",
+            QString("%1 %2 in %3 (average %4)")
+                .arg(up ? "Uploaded" : "Downloaded", humanSize(bytes), formatDuration(ms / 1000), avg));
+        m_batchDirection.remove(batch);
+        m_activeBatches = qMax(0, m_activeBatches - 1);
+        if (m_activeBatches == 0) resetProgress();
+        if (up) refreshRemote(); else rebuildLocalList();
+        updateTabTitles();
+        updateActions();
     } else if (type == "error") {
         QString msg = event["message"].toString();
-        setTransfer("Error: " + msg);
-        QMessageBox::warning(this, "SFTP Error", msg);
+        appendLog("error", msg);
+        if (!m_connected) setStatus("Connection failed");
+        m_bottomTabs->setCurrentWidget(m_log);
     } else if (type == "conflict") {
-        QString path = event["path"].toString();
-        QString direction = event["direction"].toString();
-        bool isDir = event["is_dir"].toBool();
-        bool isUpload = (direction == "upload");
-
-        QString title = isUpload ? "Upload Conflict" : "Download Conflict";
-        QString kind = isDir ? "Directory" : "File";
-        QString body = QString("%1 already exists at:\n\n%2\n\n"
-                               "How do you want to proceed?")
-                       .arg(kind, path);
-
-        QDialog dlg(this);
-        dlg.setWindowTitle(title);
-        auto *layout = new QVBoxLayout(&dlg);
-        auto *label = new QLabel(body, &dlg);
-        label->setWordWrap(true);
-        layout->addWidget(label);
-
-        auto *applyAll = new QCheckBox("Apply to all remaining conflicts", &dlg);
-        layout->addWidget(applyAll);
-
-        auto *btnRow = new QHBoxLayout();
-        auto *keepBtn = new QPushButton(isUpload ? "Keep Remote" : "Keep Local", &dlg);
-        auto *replaceBtn = new QPushButton(
-            isUpload ? "Replace Remote" : "Replace Local", &dlg);
-        auto *cancelBtn = new QPushButton("Cancel Transfer", &dlg);
-        replaceBtn->setDefault(true);
-        btnRow->addStretch();
-        btnRow->addWidget(cancelBtn);
-        btnRow->addWidget(keepBtn);
-        btnRow->addWidget(replaceBtn);
-        layout->addLayout(btnRow);
-
-        // Using custom result codes: 1 = keep, 2 = replace, 0 = cancel
-        connect(keepBtn, &QPushButton::clicked, &dlg, [&]() { dlg.done(1); });
-        connect(replaceBtn, &QPushButton::clicked, &dlg, [&]() { dlg.done(2); });
-        connect(cancelBtn, &QPushButton::clicked, &dlg, [&]() { dlg.done(0); });
-
-        int result = dlg.exec();
-        bool replace = (result == 2);
-        // If the user cancels, we still need to unblock the backend — tell it
-        // to "keep existing" so the task doesn't hang. We could additionally
-        // send a disconnect, but keeping the current file is a safer default.
-        bool apply = applyAll->isChecked() || (result == 0);
-        m_controller->respond_sftp_conflict(m_sessionId, replace, apply);
+        showConflictDialog(event);
     } else if (type == "disconnected") {
         m_connected = false;
+        m_activeBatches = 0;
+        for (auto *row : m_queueItems) delete row;
+        m_queueItems.clear();
+        resetProgress();
         setStatus("Disconnected");
-        updateButtons();
+        appendLog("error", "Disconnected from server");
+        m_remotePane->setEnabled(false);
+        updateSummary(false);
+        updateTabTitles();
+        updateActions();
     }
+}
+
+void SftpTab::resetProgress()
+{
+    m_fileBar->setValue(0);
+    m_totalBar->setValue(0);
+    m_currentLabel->setText(m_activeBatches > 0 ? "Scanning..." : "Idle");
+    m_currentLabel->setToolTip(QString());
+    m_rateLabel->clear();
+    m_rate = 0.0;
+    m_rateBatch = -1;
+}
+
+void SftpTab::showConflictDialog(const QJsonObject &event)
+{
+    bool up = event["direction"].toString() == "upload";
+    QString source = event["source"].toString();
+    QString target = event["target"].toString();
+    auto describe = [](const QJsonValue &size, const QJsonValue &mtime) {
+        QString s = humanSize((qint64)size.toDouble());
+        if (!mtime.isNull()) s += ", modified " + formatTime((qint64)mtime.toDouble());
+        return s;
+    };
+
+    // Non-modal-loop dialog: the transfer worker waits for our answer, while
+    // the rest of the UI keeps processing events.
+    auto *dlg = new QDialog(this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setWindowTitle("Target file already exists");
+    dlg->setModal(true);
+    auto *layout = new QVBoxLayout(dlg);
+
+    auto *intro = new QLabel(QString("The %1 file already exists. What should happen?")
+        .arg(up ? "remote" : "local"), dlg);
+    intro->setWordWrap(true);
+    layout->addWidget(intro);
+
+    auto *grid = new QGridLayout();
+    grid->addWidget(new QLabel("<b>Source:</b>", dlg), 0, 0, Qt::AlignTop);
+    auto *srcLbl = new QLabel(source + "\n" + describe(event["source_size"], event["source_mtime"]), dlg);
+    srcLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    srcLbl->setWordWrap(true);
+    grid->addWidget(srcLbl, 0, 1);
+    grid->addWidget(new QLabel("<b>Target:</b>", dlg), 1, 0, Qt::AlignTop);
+    auto *dstLbl = new QLabel(target + "\n" + describe(event["target_size"], event["target_mtime"]), dlg);
+    dstLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    dstLbl->setWordWrap(true);
+    grid->addWidget(dstLbl, 1, 1);
+    grid->setColumnStretch(1, 1);
+    layout->addLayout(grid);
+
+    auto *group = new QGroupBox("Action", dlg);
+    auto *gl = new QVBoxLayout(group);
+    auto *optOverwrite = new QRadioButton("Overwrite", group);
+    auto *optNewer = new QRadioButton("Overwrite if source is newer", group);
+    auto *optSkip = new QRadioButton("Skip", group);
+    optOverwrite->setChecked(true);
+    gl->addWidget(optOverwrite);
+    gl->addWidget(optNewer);
+    gl->addWidget(optSkip);
+    layout->addWidget(group);
+
+    auto *applyAll = new QCheckBox("Always use this action for the rest of this transfer", dlg);
+    layout->addWidget(applyAll);
+
+    auto *buttons = new QDialogButtonBox(dlg);
+    auto *okBtn = buttons->addButton(QDialogButtonBox::Ok);
+    auto *cancelBtn = buttons->addButton("Cancel transfer", QDialogButtonBox::RejectRole);
+    okBtn->setDefault(true);
+    layout->addWidget(buttons);
+
+    auto answered = std::make_shared<bool>(false);
+    auto respond = [this, answered](int choice, bool all) {
+        if (*answered) return;
+        *answered = true;
+        m_controller->respond_sftp_conflict(m_sessionId, choice, all);
+    };
+    connect(okBtn, &QPushButton::clicked, dlg, [=]() {
+        int choice = optOverwrite->isChecked() ? 1 : optNewer->isChecked() ? 2 : 0;
+        respond(choice, applyAll->isChecked());
+        dlg->accept();
+    });
+    connect(cancelBtn, &QPushButton::clicked, dlg, [=]() {
+        respond(3, true);
+        dlg->reject();
+    });
+    // Closing the window counts as "Cancel transfer" so the worker never hangs.
+    connect(dlg, &QDialog::finished, this, [=](int) { respond(3, true); });
+
+    dlg->resize(560, dlg->sizeHint().height());
+    dlg->open();
 }
 
 // ── Navigation ──
-void SftpTab::navLocalUp()
-{
-    QDir d(m_localPath);
-    if (d.cdUp()) {
-        m_localPath = d.absolutePath();
-        rebuildLocalList();
-    }
-}
-
-void SftpTab::navLocalHome()
-{
-    m_localPath = QDir::homePath();
-    rebuildLocalList();
-}
-
-void SftpTab::navLocalRefresh() { rebuildLocalList(); }
 
 void SftpTab::navLocalTo(const QString &path)
 {
-    QDir d(path);
-    if (!d.exists()) {
-        QMessageBox::warning(this, "Local", "Path does not exist: " + path);
+    QString expanded = path.trimmed();
+    if (expanded.startsWith("~")) expanded = QDir::homePath() + expanded.mid(1);
+    QDir d(expanded);
+    if (expanded.isEmpty() || !d.exists()) {
+        appendLog("error", "Local folder does not exist: " + path);
+        m_localPathEdit->setText(m_localPath);
+        return;
+    }
+    if (!d.isReadable()) {
+        appendLog("error", "Permission denied: " + d.absolutePath());
         m_localPathEdit->setText(m_localPath);
         return;
     }
     m_localPath = d.absolutePath();
+    m_localTree->clearSelection();
     rebuildLocalList();
 }
 
-void SftpTab::navRemoteUp()
+void SftpTab::navLocalUp()
+{
+    QDir d(m_localPath);
+    if (d.cdUp()) navLocalTo(d.absolutePath());
+}
+
+void SftpTab::navRemoteTo(const QString &path)
 {
     if (!m_connected) return;
-    QString p = remoteParent(m_remotePath);
+    QString p = path.trimmed();
+    if (p.isEmpty()) p = ".";
+    if (p.startsWith("~")) p = (m_remoteHome.isEmpty() ? QString(".") : m_remoteHome) + p.mid(1);
     QJsonObject o;
     o["type"] = "list_dir";
     o["path"] = p;
     sendCmd(o);
 }
 
-void SftpTab::navRemoteHome()
+void SftpTab::navRemoteUp()
 {
-    if (!m_connected) return;
-    QJsonObject o;
-    o["type"] = "list_dir";
-    o["path"] = ".";
-    sendCmd(o);
+    navRemoteTo(remoteParent(m_remotePath));
 }
 
-void SftpTab::navRemoteRefresh()
+void SftpTab::refreshRemote()
 {
-    if (!m_connected) return;
-    QJsonObject o;
-    o["type"] = "list_dir";
-    o["path"] = m_remotePath;
-    sendCmd(o);
-}
-
-void SftpTab::navRemoteTo(const QString &path)
-{
-    if (!m_connected) return;
-    QJsonObject o;
-    o["type"] = "list_dir";
-    o["path"] = path;
-    sendCmd(o);
+    navRemoteTo(m_remotePath);
 }
 
 void SftpTab::activateLocal(QTreeWidgetItem *item)
 {
     if (!item) return;
-    bool isDir = item->data(0, Qt::UserRole + 1).toBool();
-    QString name = item->data(0, Qt::UserRole).toString();
-    if (!isDir) return;
-    QDir d(m_localPath);
-    if (d.cd(name)) {
-        m_localPath = d.absolutePath();
-        rebuildLocalList();
+    if (item->data(0, IsParentRole).toBool()) { navLocalUp(); return; }
+    QString name = item->data(0, NameRole).toString();
+    if (item->data(0, IsDirRole).toBool()) {
+        navLocalTo(QDir(m_localPath).absoluteFilePath(name));
+    } else if (m_connected) {
+        // Double-clicking a file transfers it, like most FTP clients.
+        uploadLocalPaths({QDir(m_localPath).absoluteFilePath(name)}, m_remotePath);
     }
 }
 
 void SftpTab::activateRemote(QTreeWidgetItem *item)
 {
     if (!item || !m_connected) return;
-    bool isDir = item->data(0, Qt::UserRole + 1).toBool();
-    QString name = item->data(0, Qt::UserRole).toString();
-    if (!isDir) return;
-    QString p = remoteJoin(m_remotePath, name);
-    QJsonObject o;
-    o["type"] = "list_dir";
-    o["path"] = p;
-    sendCmd(o);
+    if (item->data(0, IsParentRole).toBool()) { navRemoteUp(); return; }
+    QString name = item->data(0, NameRole).toString();
+    if (item->data(0, IsDirRole).toBool()) {
+        navRemoteTo(remoteJoin(m_remotePath, name));
+    } else {
+        downloadRemotePaths({remoteJoin(m_remotePath, name)}, m_localPath);
+    }
 }
 
 // ── Transfers ──
-void SftpTab::doUpload()
+
+void SftpTab::uploadSelected(const QString &remoteDir)
 {
-    if (!m_connected) return;
-    QStringList names = selectedNames(m_localTree);
-    if (names.isEmpty()) return;
-
-    setTransfer(
-        names.size() == 1
-            ? "Uploading " + names.first() + "..."
-            : QString("Uploading %1 items...").arg(names.size())
-    );
-
+    QStringList paths;
     QDir dir(m_localPath);
-    for (const QString &name : names) {
-        QJsonObject o;
-        o["type"] = "upload";
-        o["local"] = dir.absoluteFilePath(name);
-        o["remote"] = remoteJoin(m_remotePath, name);
-        sendCmd(o);
-    }
+    for (const auto &e : selectedEntries(m_localTree)) paths << dir.absoluteFilePath(e.name);
+    uploadLocalPaths(paths, remoteDir);
 }
 
-void SftpTab::doDownload()
+void SftpTab::downloadSelected(const QString &localDir)
+{
+    QStringList paths;
+    for (const auto &e : selectedEntries(m_remoteTree)) paths << remoteJoin(m_remotePath, e.name);
+    downloadRemotePaths(paths, localDir);
+}
+
+void SftpTab::uploadLocalPaths(const QStringList &paths, const QString &remoteDir)
+{
+    if (!m_connected || paths.isEmpty()) return;
+    QJsonArray items;
+    for (const QString &p : paths) {
+        QFileInfo fi(p);
+        QString name = fi.fileName();
+        if (name.isEmpty()) continue;
+        QJsonObject it;
+        it["local"] = fi.absoluteFilePath();
+        it["remote"] = remoteJoin(remoteDir, name);
+        items.append(it);
+    }
+    if (items.isEmpty()) return;
+    QJsonObject o;
+    o["type"] = "upload";
+    o["items"] = items;
+    sendCmd(o);
+    m_activeBatches++;
+    if (m_activeBatches == 1) resetProgress();
+    appendLog("command", QString("Upload %1 item(s) to %2").arg(items.size()).arg(remoteDir));
+    m_bottomTabs->setCurrentWidget(m_queueTree);
+    updateActions();
+}
+
+void SftpTab::downloadRemotePaths(const QStringList &paths, const QString &localDir)
+{
+    if (!m_connected || paths.isEmpty()) return;
+    QJsonArray items;
+    QDir dir(localDir);
+    for (const QString &p : paths) {
+        QString name = remoteBaseName(p);
+        if (name.isEmpty() || name == "/" || name == "." || name == "..") continue;
+        QJsonObject it;
+        it["remote"] = p;
+        it["local"] = dir.absoluteFilePath(name);
+        items.append(it);
+    }
+    if (items.isEmpty()) return;
+    QJsonObject o;
+    o["type"] = "download";
+    o["items"] = items;
+    sendCmd(o);
+    m_activeBatches++;
+    if (m_activeBatches == 1) resetProgress();
+    appendLog("command", QString("Download %1 item(s) to %2").arg(items.size()).arg(localDir));
+    m_bottomTabs->setCurrentWidget(m_queueTree);
+    updateActions();
+}
+
+void SftpTab::retryFailed()
 {
     if (!m_connected) return;
-    QStringList names = selectedNames(m_remoteTree);
-    if (names.isEmpty()) return;
-
-    setTransfer(
-        names.size() == 1
-            ? "Downloading " + names.first() + "..."
-            : QString("Downloading %1 items...").arg(names.size())
-    );
-
-    QDir dir(m_localPath);
-    for (const QString &name : names) {
-        QJsonObject o;
-        o["type"] = "download";
-        o["remote"] = remoteJoin(m_remotePath, name);
-        o["local"] = dir.absoluteFilePath(name);
-        sendCmd(o);
+    QJsonArray ups, downs;
+    for (int i = 0; i < m_failedTree->topLevelItemCount(); ++i) {
+        auto *row = m_failedTree->topLevelItem(i);
+        QJsonObject it;
+        it["local"] = row->data(TColLocal, Qt::UserRole).toString();
+        it["remote"] = row->data(TColRemote, Qt::UserRole).toString();
+        (row->data(0, Qt::UserRole).toString() == "upload" ? ups : downs).append(it);
     }
+    m_failedTree->clear();
+    updateTabTitles();
+    for (int pass = 0; pass < 2; ++pass) {
+        QJsonArray &items = pass == 0 ? ups : downs;
+        if (items.isEmpty()) continue;
+        QJsonObject o;
+        o["type"] = pass == 0 ? "upload" : "download";
+        o["items"] = items;
+        sendCmd(o);
+        m_activeBatches++;
+        appendLog("command", QString("Retry %1 failed %2(s)").arg(items.size()).arg(pass == 0 ? "upload" : "download"));
+    }
+    m_bottomTabs->setCurrentWidget(m_queueTree);
+    updateActions();
 }
+
+void SftpTab::cancelTransfers()
+{
+    if (m_activeBatches == 0) return;
+    m_controller->cancel_sftp_transfers(m_sessionId);
+    appendLog("warning", "Cancelling transfers...");
+    m_currentLabel->setText("Cancelling...");
+}
+
+// ── Drag and drop between panes ──
+
+bool SftpTab::eventFilter(QObject *obj, QEvent *event)
+{
+    bool toRemote = m_remoteTree && obj == m_remoteTree->viewport();
+    bool toLocal = m_localTree && obj == m_localTree->viewport();
+    if (!toRemote && !toLocal) return QWidget::eventFilter(obj, event);
+
+    switch (event->type()) {
+    case QEvent::DragEnter:
+    case QEvent::DragMove: {
+        auto *de = static_cast<QDragMoveEvent *>(event);
+        bool ok = false;
+        if (toRemote)
+            ok = m_connected && (de->source() == m_localTree ||
+                                 (!de->source() && de->mimeData()->hasUrls()));
+        else
+            ok = m_connected && de->source() == m_remoteTree;
+        if (ok) {
+            de->setDropAction(Qt::CopyAction);
+            de->accept();
+        } else {
+            de->ignore();
+        }
+        return true;
+    }
+    case QEvent::Drop: {
+        auto *de = static_cast<QDropEvent *>(event);
+        QTreeWidget *tree = toRemote ? m_remoteTree : m_localTree;
+        QTreeWidgetItem *target = tree->itemAt(de->position().toPoint());
+        QString sub;
+        bool parentDir = false;
+        if (target && target->data(0, IsParentRole).toBool()) parentDir = true;
+        else if (target && target->data(0, IsDirRole).toBool() && !target->isSelected())
+            sub = target->data(0, NameRole).toString();
+
+        if (toRemote) {
+            QString dir = parentDir ? remoteParent(m_remotePath)
+                        : sub.isEmpty() ? m_remotePath : remoteJoin(m_remotePath, sub);
+            if (de->source() == m_localTree) {
+                uploadSelected(dir);
+            } else if (de->mimeData()->hasUrls()) {
+                QStringList paths;
+                for (const QUrl &u : de->mimeData()->urls())
+                    if (u.isLocalFile()) paths << u.toLocalFile();
+                uploadLocalPaths(paths, dir);
+            }
+        } else if (de->source() == m_remoteTree) {
+            QDir base(m_localPath);
+            QString dir = m_localPath;
+            if (parentDir) { if (base.cdUp()) dir = base.absolutePath(); }
+            else if (!sub.isEmpty()) dir = base.absoluteFilePath(sub);
+            downloadSelected(dir);
+        }
+        de->setDropAction(Qt::CopyAction);
+        de->accept();
+        return true;
+    }
+    default:
+        break;
+    }
+    return QWidget::eventFilter(obj, event);
+}
+
+// ── Context menus ──
+
+void SftpTab::showLocalMenu(const QPoint &pos)
+{
+    prepareContextSelection(m_localTree, pos);
+    auto sel = selectedEntries(m_localTree);
+
+    QMenu menu(this);
+    auto *uploadAct = menu.addAction(themedIcon("go-next", QStyle::SP_ArrowRight), "Upload");
+    auto *openAct = menu.addAction("Open folder");
+    menu.addSeparator();
+    auto *mkdirAct = menu.addAction(themedIcon("folder-new", QStyle::SP_FileDialogNewFolder), "Create folder");
+    auto *renameAct = menu.addAction("Rename");
+    auto *deleteAct = menu.addAction(themedIcon("edit-delete", QStyle::SP_TrashIcon), "Delete");
+    menu.addSeparator();
+    auto *refreshAct = menu.addAction(themedIcon("view-refresh", QStyle::SP_BrowserReload), "Refresh");
+
+    uploadAct->setEnabled(m_connected && !sel.isEmpty());
+    openAct->setEnabled(sel.size() == 1 && sel.first().isDir);
+    renameAct->setEnabled(sel.size() == 1);
+    deleteAct->setEnabled(!sel.isEmpty());
+
+    QAction *chosen = menu.exec(m_localTree->viewport()->mapToGlobal(pos));
+    if (chosen == uploadAct) uploadSelected(m_remotePath);
+    else if (chosen == openAct) navLocalTo(QDir(m_localPath).absoluteFilePath(sel.first().name));
+    else if (chosen == mkdirAct) doNewFolderLocal();
+    else if (chosen == renameAct) doRenameLocal();
+    else if (chosen == deleteAct) doDeleteLocal();
+    else if (chosen == refreshAct) rebuildLocalList();
+}
+
+void SftpTab::showRemoteMenu(const QPoint &pos)
+{
+    if (!m_connected) return;
+    prepareContextSelection(m_remoteTree, pos);
+    auto sel = selectedEntries(m_remoteTree);
+
+    QMenu menu(this);
+    auto *downloadAct = menu.addAction(themedIcon("go-previous", QStyle::SP_ArrowLeft), "Download");
+    auto *openAct = menu.addAction("Open folder");
+    menu.addSeparator();
+    auto *mkdirAct = menu.addAction(themedIcon("folder-new", QStyle::SP_FileDialogNewFolder), "Create folder");
+    auto *renameAct = menu.addAction("Rename");
+    auto *deleteAct = menu.addAction(themedIcon("edit-delete", QStyle::SP_TrashIcon), "Delete");
+    menu.addSeparator();
+    auto *copyAct = menu.addAction(themedIcon("edit-copy", QStyle::SP_FileIcon), "Copy path to clipboard");
+    auto *refreshAct = menu.addAction(themedIcon("view-refresh", QStyle::SP_BrowserReload), "Refresh");
+
+    downloadAct->setEnabled(!sel.isEmpty());
+    openAct->setEnabled(sel.size() == 1 && sel.first().isDir);
+    renameAct->setEnabled(sel.size() == 1);
+    deleteAct->setEnabled(!sel.isEmpty());
+
+    QAction *chosen = menu.exec(m_remoteTree->viewport()->mapToGlobal(pos));
+    if (chosen == downloadAct) downloadSelected(m_localPath);
+    else if (chosen == openAct) navRemoteTo(remoteJoin(m_remotePath, sel.first().name));
+    else if (chosen == mkdirAct) doNewFolderRemote();
+    else if (chosen == renameAct) doRenameRemote();
+    else if (chosen == deleteAct) doDeleteRemote();
+    else if (chosen == copyAct) {
+        QStringList paths;
+        for (const auto &e : sel) paths << remoteJoin(m_remotePath, e.name);
+        if (paths.isEmpty()) paths << m_remotePath;
+        QApplication::clipboard()->setText(paths.join('\n'));
+    }
+    else if (chosen == refreshAct) refreshRemote();
+}
+
+// ── File operations ──
 
 void SftpTab::doDeleteLocal()
 {
-    QStringList names = selectedNames(m_localTree);
-    if (names.isEmpty()) return;
+    auto sel = selectedEntries(m_localTree);
+    if (sel.isEmpty()) return;
 
-    QString prompt = names.size() == 1
-        ? "Delete '" + QDir(m_localPath).absoluteFilePath(names.first()) + "'?\n\nThis cannot be undone."
-        : QString("Delete %1 selected local items?\n\nThis cannot be undone.").arg(names.size());
-
-    auto reply = QMessageBox::question(this, "Delete Local",
-        prompt,
-        QMessageBox::Yes | QMessageBox::No);
-    if (reply != QMessageBox::Yes) return;
-
-    QStringList failed;
     QDir dir(m_localPath);
-    for (const QString &name : names) {
-        QString full = dir.absoluteFilePath(name);
-        if (!removeLocalRecursive(full)) {
-            failed << full;
-        }
-    }
+    QString prompt = sel.size() == 1
+        ? "Delete '" + dir.absoluteFilePath(sel.first().name) + "'" +
+          (sel.first().isDir ? " and everything in it?" : "?") + "\n\nThis cannot be undone."
+        : QString("Delete %1 selected local items, including folder contents?\n\nThis cannot be undone.").arg(sel.size());
+    if (QMessageBox::question(this, "Delete local files", prompt,
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
 
-    if (!failed.isEmpty()) {
-        QMessageBox::warning(
-            this,
-            "Delete Local",
-            failed.size() == 1
-                ? "Failed to delete: " + failed.first()
-                : QString("Failed to delete %1 local items.").arg(failed.size())
-        );
+    for (const auto &e : sel) {
+        QString full = dir.absoluteFilePath(e.name);
+        if (removeLocalRecursive(full)) appendLog("info", "Deleted " + full);
+        else appendLog("error", "Failed to delete " + full);
     }
     rebuildLocalList();
 }
@@ -880,39 +1649,34 @@ void SftpTab::doDeleteLocal()
 void SftpTab::doDeleteRemote()
 {
     if (!m_connected) return;
-    QStringList names = selectedNames(m_remoteTree);
-    if (names.isEmpty()) return;
+    auto sel = selectedEntries(m_remoteTree);
+    if (sel.isEmpty()) return;
 
-    QString prompt = names.size() == 1
-        ? "Delete '" + remoteJoin(m_remotePath, names.first()) + "' on remote?\n\nThis cannot be undone."
-        : QString("Delete %1 selected remote items?\n\nThis cannot be undone.").arg(names.size());
+    QString prompt = sel.size() == 1
+        ? "Delete '" + remoteJoin(m_remotePath, sel.first().name) + "' on the server" +
+          (sel.first().isDir ? ", including everything in it?" : "?") + "\n\nThis cannot be undone."
+        : QString("Delete %1 selected remote items, including folder contents?\n\nThis cannot be undone.").arg(sel.size());
+    if (QMessageBox::question(this, "Delete remote files", prompt,
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
 
-    auto reply = QMessageBox::question(this, "Delete Remote",
-        prompt,
-        QMessageBox::Yes | QMessageBox::No);
-    if (reply != QMessageBox::Yes) return;
-
-    for (const QString &name : names) {
-        QJsonObject o;
-        o["type"] = "remove";
-        o["path"] = remoteJoin(m_remotePath, name);
-        sendCmd(o);
-    }
-    // Refresh the listing a moment later; the backend currently doesn't
-    // emit a dedicated "removed" event, so trigger a relist.
-    QTimer::singleShot(300, this, [this]() { navRemoteRefresh(); });
+    QJsonArray paths;
+    for (const auto &e : sel) paths.append(remoteJoin(m_remotePath, e.name));
+    QJsonObject o;
+    o["type"] = "remove";
+    o["paths"] = paths;
+    sendCmd(o);
+    appendLog("command", QString("Delete %1 remote item(s)").arg(paths.size()));
 }
 
 void SftpTab::doNewFolderLocal()
 {
     bool ok = false;
-    QString name = QInputDialog::getText(this, "New Folder", "Folder name:",
-        QLineEdit::Normal, QString(), &ok);
+    QString name = QInputDialog::getText(this, "Create folder", "Folder name:",
+        QLineEdit::Normal, QString(), &ok).trimmed();
     if (!ok || name.isEmpty()) return;
     QDir d(m_localPath);
-    if (!d.mkdir(name)) {
-        QMessageBox::warning(this, "New Folder", "Failed to create: " + name);
-    }
+    if (!d.mkpath(name)) appendLog("error", "Failed to create folder " + d.absoluteFilePath(name));
     rebuildLocalList();
 }
 
@@ -920,48 +1684,44 @@ void SftpTab::doNewFolderRemote()
 {
     if (!m_connected) return;
     bool ok = false;
-    QString name = QInputDialog::getText(this, "New Remote Folder", "Folder name:",
-        QLineEdit::Normal, QString(), &ok);
+    QString name = QInputDialog::getText(this, "Create remote folder", "Folder name:",
+        QLineEdit::Normal, QString(), &ok).trimmed();
     if (!ok || name.isEmpty()) return;
     QJsonObject o;
     o["type"] = "mkdir";
-    o["path"] = remoteJoin(m_remotePath, name);
+    o["path"] = name.startsWith('/') ? name : remoteJoin(m_remotePath, name);
     sendCmd(o);
-    QTimer::singleShot(300, this, [this]() { navRemoteRefresh(); });
 }
 
 void SftpTab::doRenameLocal()
 {
-    auto sel = m_localTree->selectedItems();
-    if (sel.isEmpty()) return;
-    QString oldName = sel.first()->data(0, Qt::UserRole).toString();
+    auto sel = selectedEntries(m_localTree);
+    if (sel.size() != 1) return;
+    QString oldName = sel.first().name;
     bool ok = false;
-    QString newName = QInputDialog::getText(this, "Rename",
-        "New name:", QLineEdit::Normal, oldName, &ok);
+    QString newName = QInputDialog::getText(this, "Rename", "New name:",
+        QLineEdit::Normal, oldName, &ok).trimmed();
     if (!ok || newName.isEmpty() || newName == oldName) return;
     QDir d(m_localPath);
-    if (!d.rename(oldName, newName)) {
-        QMessageBox::warning(this, "Rename", "Failed to rename.");
-    }
+    if (!d.rename(oldName, newName)) appendLog("error", "Failed to rename " + oldName);
     rebuildLocalList();
 }
 
 void SftpTab::doRenameRemote()
 {
     if (!m_connected) return;
-    auto sel = m_remoteTree->selectedItems();
-    if (sel.isEmpty()) return;
-    QString oldName = sel.first()->data(0, Qt::UserRole).toString();
+    auto sel = selectedEntries(m_remoteTree);
+    if (sel.size() != 1) return;
+    QString oldName = sel.first().name;
     bool ok = false;
-    QString newName = QInputDialog::getText(this, "Rename Remote",
-        "New name:", QLineEdit::Normal, oldName, &ok);
+    QString newName = QInputDialog::getText(this, "Rename", "New name:",
+        QLineEdit::Normal, oldName, &ok).trimmed();
     if (!ok || newName.isEmpty() || newName == oldName) return;
     QJsonObject o;
     o["type"] = "rename";
     o["from"] = remoteJoin(m_remotePath, oldName);
-    o["to"] = remoteJoin(m_remotePath, newName);
+    o["to"] = newName.startsWith('/') ? newName : remoteJoin(m_remotePath, newName);
     sendCmd(o);
-    QTimer::singleShot(300, this, [this]() { navRemoteRefresh(); });
 }
 
 // ─────────────────────────── MainWindow ────────────────────────────
@@ -1969,6 +2729,16 @@ void MainWindow::addSftpTab(const QString &sessionId, const QString &title)
 
 void MainWindow::onTabCloseRequested(int tabIndex)
 {
+    if (m_tabSessions.contains(tabIndex)) {
+        SftpTab *sftp = m_sftpTabs.value(m_tabSessions[tabIndex], nullptr);
+        if (sftp && sftp->hasActiveTransfers()) {
+            auto reply = QMessageBox::question(this, "Transfers in progress",
+                "File transfers are still running in this tab.\n\n"
+                "Close it and cancel them?",
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (reply != QMessageBox::Yes) return;
+        }
+    }
     if (m_tabSessions.contains(tabIndex)) {
         QString sessionId = m_tabSessions[tabIndex];
         m_controller->disconnect_session(sessionId);
