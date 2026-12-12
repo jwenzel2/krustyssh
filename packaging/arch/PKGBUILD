@@ -14,7 +14,8 @@ options=('!lto')
 source=()
 
 # Build from the local working tree rather than a downloaded tarball.
-# Run `makepkg -si` from this directory to build and install.
+# Run ./build-package.sh from this directory to build; the package lands
+# in ~/Projects/krustyssh-packages (older builds move to its old/ folder).
 _projroot="$startdir/../.."
 
 prepare() {
