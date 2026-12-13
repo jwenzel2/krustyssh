@@ -3206,7 +3206,7 @@ extern "C" int krustyssh_run_qt(int argc, char **argv)
 {
     QApplication app(argc, argv);
     app.setApplicationName("krustyssh");
-    app.setApplicationVersion("4.5.0");
+    app.setApplicationVersion("4.6.0");
     app.setDesktopFileName("krustyssh");
 
     // Application icon — try the XDG icon theme first (populated when the
