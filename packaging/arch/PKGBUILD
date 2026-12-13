@@ -1,6 +1,6 @@
 # Maintainer: Jeremiah Wenzel
 pkgname=krustyssh
-pkgver=4.4.0
+pkgver=4.5.0
 pkgrel=1
 pkgdesc="Qt6-based SSH client with tabbed terminals"
 arch=('x86_64')
