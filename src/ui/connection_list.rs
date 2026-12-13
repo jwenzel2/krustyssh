@@ -1,6 +1,5 @@
 use super::types::ConnectionItem;
 use crate::app::SharedState;
-use crate::models::connection::ConnectionProfile;
 
 /// Build the connection item list from the profile store.
 pub fn build_connection_items(state: &SharedState, filter: &str) -> Vec<ConnectionItem> {
@@ -20,7 +19,6 @@ pub fn build_connection_items(state: &SharedState, filter: &str) -> Vec<Connecti
             name.contains(&filter) || subtitle.contains(&filter)
         })
         .map(|(idx, p)| ConnectionItem {
-            id: p.id.to_string(),
             name: p.name.clone(),
             subtitle: format!("{}@{}:{}", p.username, p.hostname, p.port),
             index: idx as i32,
@@ -28,8 +26,3 @@ pub fn build_connection_items(state: &SharedState, filter: &str) -> Vec<Connecti
         .collect()
 }
 
-/// Get a profile by index.
-pub fn get_profile_by_index(state: &SharedState, index: usize) -> Option<ConnectionProfile> {
-    let store = state.profile_store.lock().unwrap();
-    store.profiles.get(index).cloned()
-}
