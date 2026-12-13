@@ -2,7 +2,6 @@ use uuid::Uuid;
 
 use super::types::KeyItem;
 use crate::app::SharedState;
-use crate::config::Settings;
 use crate::keys::generate::{generate_keypair, import_keypair};
 use crate::keys::storage::KeyStore;
 use crate::models::connection::{AuthMethod, ConnectionProfile, KeyAlgorithm};
@@ -26,8 +25,7 @@ pub fn build_key_items(state: &SharedState) -> Vec<KeyItem> {
     store
         .keys
         .iter()
-        .enumerate()
-        .map(|(idx, k)| {
+        .map(|k| {
             let pub_preview = KeyStore::read_public_key(&k.id)
                 .map(|key_text| {
                     let trimmed = key_text.trim();
@@ -39,10 +37,7 @@ pub fn build_key_items(state: &SharedState) -> Vec<KeyItem> {
                 })
                 .unwrap_or_else(|_| k.public_key_fingerprint.clone());
             KeyItem {
-                id: k.id.to_string(),
-                name: k.name.clone(),
                 subtitle: format!("{} - {}", k.algorithm, pub_preview),
-                index: idx as i32,
             }
         })
         .collect()
