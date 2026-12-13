@@ -34,6 +34,7 @@ pub mod ffi {
             use_cloudflare: bool,
             auth_method: i32,
             key_index: i32,
+            tunnels_json: &QString,
             editing_index: i32,
         ) -> QString;
 
@@ -213,6 +214,8 @@ struct SessionState {
     sftp_conflict_response_tx:
         Option<async_channel::Sender<crate::ssh::sftp::SftpConflictResponse>>,
     sftp_control: Option<Arc<crate::ssh::sftp::TransferControl>>,
+    /// Port forwards this session was started with, to label tunnel events.
+    tunnels: Vec<crate::models::tunnel::TunnelConfig>,
 }
 
 /// Inner mutable state behind Arc<Mutex> to keep the QObject struct Unpin.
@@ -286,9 +289,14 @@ impl ffi::AppController {
     fn save_connection(
         self: Pin<&mut Self>,
         name: &QString, hostname: &QString, port: i32, username: &QString,
-        use_cloudflare: bool, auth_method: i32, key_index: i32, editing_index: i32,
+        use_cloudflare: bool, auth_method: i32, key_index: i32, tunnels_json: &QString,
+        editing_index: i32,
     ) -> QString {
         let state = with_state!(self, "Not initialized");
+        let tunnels = match dialogs::parse_tunnels_json(&tunnels_json.to_string()) {
+            Ok(t) => t,
+            Err(e) => return QString::from(&e[..]),
+        };
         let (_, key_ids) = dialogs::build_key_names(&state);
         let (existing_id, existing_created_at) = if editing_index >= 0 {
             let store = state.profile_store.lock().unwrap();
@@ -300,7 +308,7 @@ impl ffi::AppController {
         match dialogs::save_connection_profile(
             &state, &name.to_string(), &hostname.to_string(), port as u16,
             &username.to_string(), use_cloudflare, auth_method, &key_ids,
-            key_index, Vec::new(), existing_id, existing_created_at,
+            key_index, tunnels, existing_id, existing_created_at,
         ) {
             Ok(()) => QString::from(""),
             Err(e) => QString::from(&e[..]),
@@ -557,6 +565,7 @@ impl ffi::AppController {
         let (event_tx, event_rx) = async_channel::bounded(256);
         let terminal_type = state.settings.lock().unwrap().default_terminal_type.clone();
 
+        let tunnels = profile.tunnels.clone();
         let cmd_tx = crate::ssh::session::spawn_session(
             profile, password_opt, key_passphrase_opt, terminal_type, 80, 24, event_tx,
         );
@@ -564,7 +573,7 @@ impl ffi::AppController {
         self.rust().inner.lock().unwrap().sessions.insert(session_id.clone(), SessionState {
             cmd_tx, event_rx, pty_master_fd: None, is_sftp: false,
             sftp_cmd_tx: None, sftp_event_rx: None, host_key_response_tx: None,
-            sftp_conflict_response_tx: None, sftp_control: None,
+            sftp_conflict_response_tx: None, sftp_control: None, tunnels,
         });
         QString::from(&session_id[..])
     }
@@ -597,7 +606,7 @@ impl ffi::AppController {
             cmd_tx: dummy_cmd_tx, event_rx, pty_master_fd: None, is_sftp: true,
             sftp_cmd_tx: Some(sftp_handle.cmd_tx), sftp_event_rx: Some(sftp_event_rx),
             host_key_response_tx: None, sftp_conflict_response_tx: None,
-            sftp_control: Some(sftp_handle.control),
+            sftp_control: Some(sftp_handle.control), tunnels: Vec::new(),
         });
         QString::from(&session_id[..])
     }
@@ -710,10 +719,22 @@ impl ffi::AppController {
                             "key_type": key_type, "fingerprint": fingerprint, "status": st,
                         })
                     }
-                    crate::app::SshEvent::TunnelEstablished(id) =>
-                        json!({"session": sid, "type": "tunnel_established", "tunnel_id": id.to_string()}),
-                    crate::app::SshEvent::TunnelFailed(id, e) =>
-                        json!({"session": sid, "type": "tunnel_failed", "tunnel_id": id.to_string(), "error": e}),
+                    crate::app::SshEvent::TunnelEstablished(id) | crate::app::SshEvent::TunnelFailed(id, _) => {
+                        let tc = i.sessions.get(sid).and_then(|s| s.tunnels.iter().find(|t| t.id == *id));
+                        let mut v = json!({
+                            "session": sid, "tunnel_id": id.to_string(),
+                            "name": tc.map(|t| t.name.as_str()).unwrap_or(""),
+                            "listen": tc.map(|t| format!("{}:{}", t.local_host, t.local_port)).unwrap_or_default(),
+                            "target": tc.map(|t| format!("{}:{}", t.remote_host, t.remote_port)).unwrap_or_default(),
+                        });
+                        if let crate::app::SshEvent::TunnelFailed(_, e) = &event {
+                            v["type"] = json!("tunnel_failed");
+                            v["error"] = json!(e);
+                        } else {
+                            v["type"] = json!("tunnel_established");
+                        }
+                        v
+                    }
                 };
                 events.push(v);
             }

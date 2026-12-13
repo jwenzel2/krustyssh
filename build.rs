@@ -97,6 +97,7 @@ const MAIN_WINDOW_H: &str = r#"
 #include <QSpinBox>
 #include <QToolButton>
 #include <QToolTip>
+#include <QStatusBar>
 #include <QPolygonF>
 #include <QPainterPath>
 #include <QPixmap>
@@ -2072,12 +2073,136 @@ void MainWindow::onEditConnection(int index)
     showConnectionDialog(index);
 }
 
+// ───────────────────── Port forward editing ─────────────────────
+
+namespace {
+
+bool isLoopbackHost(const QString &host)
+{
+    QString h = host.trimmed().toLower();
+    return h.isEmpty() || h == "localhost" || h == "::1" || h.startsWith("127.");
+}
+
+QString forwardListen(const QJsonObject &f)
+{
+    return f["local_host"].toString() + ":" + QString::number(f["local_port"].toInt());
+}
+
+QString forwardTarget(const QJsonObject &f)
+{
+    return f["remote_host"].toString() + ":" + QString::number(f["remote_port"].toInt());
+}
+
+// Show the add/edit dialog for one local forward. Returns false on cancel.
+bool editForwardDialog(QWidget *parent, QJsonObject &fwd, bool isNew)
+{
+    QDialog dlg(parent);
+    dlg.setWindowTitle(isNew ? "Add Port Forward" : "Edit Port Forward");
+    dlg.setModal(true);
+
+    auto *layout = new QVBoxLayout(&dlg);
+    auto *form = new QFormLayout();
+    layout->addLayout(form);
+
+    auto *nameEdit = new QLineEdit(fwd["name"].toString());
+    nameEdit->setPlaceholderText("Optional, e.g. Web admin");
+    form->addRow("Name:", nameEdit);
+
+    auto *bindEdit = new QLineEdit(fwd["local_host"].toString("127.0.0.1"));
+    bindEdit->setToolTip("Address on this computer to listen on. 127.0.0.1 keeps the forward private to this computer.");
+    form->addRow("Listen address:", bindEdit);
+
+    auto *localPort = new QSpinBox();
+    localPort->setRange(1, 65535);
+    localPort->setValue(fwd["local_port"].toInt(8080));
+    form->addRow("Local port:", localPort);
+
+    auto *remoteHost = new QLineEdit(fwd["remote_host"].toString("localhost"));
+    remoteHost->setToolTip("Host to connect to, as seen from the SSH server. localhost means the server itself.");
+    form->addRow("Destination host:", remoteHost);
+
+    auto *remotePort = new QSpinBox();
+    remotePort->setRange(1, 65535);
+    remotePort->setValue(fwd["remote_port"].toInt(80));
+    form->addRow("Destination port:", remotePort);
+
+    auto *enabled = new QCheckBox("Start when connecting");
+    enabled->setChecked(fwd.contains("enabled") ? fwd["enabled"].toBool() : true);
+    form->addRow(QString(), enabled);
+
+    auto *summary = new QLabel();
+    summary->setWordWrap(true);
+    summary->setForegroundRole(QPalette::PlaceholderText);
+    layout->addWidget(summary);
+
+    auto updateSummary = [=]() {
+        QString bind = bindEdit->text().trimmed();
+        if (bind.isEmpty()) bind = "127.0.0.1";
+        QString host = remoteHost->text().trimmed();
+        if (host.isEmpty()) host = "?";
+        QString text = QString("Connections to %1:%2 on this computer go through the SSH server to %3:%4.")
+            .arg(bind).arg(localPort->value()).arg(host).arg(remotePort->value());
+        if (!isLoopbackHost(bind))
+            text += "\nThis address is reachable from your network, not just this computer.";
+        summary->setText(text);
+    };
+    QObject::connect(bindEdit, &QLineEdit::textChanged, &dlg, updateSummary);
+    QObject::connect(remoteHost, &QLineEdit::textChanged, &dlg, updateSummary);
+    QObject::connect(localPort, QOverload<int>::of(&QSpinBox::valueChanged), &dlg, updateSummary);
+    QObject::connect(remotePort, QOverload<int>::of(&QSpinBox::valueChanged), &dlg, updateSummary);
+    updateSummary();
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
+        if (remoteHost->text().trimmed().isEmpty()) {
+            QMessageBox::warning(&dlg, "Port Forward", "Enter a destination host.");
+            return;
+        }
+        dlg.accept();
+    });
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    if (dlg.exec() != QDialog::Accepted) return false;
+
+    QString bind = bindEdit->text().trimmed();
+    fwd["name"] = nameEdit->text().trimmed();
+    fwd["local_host"] = bind.isEmpty() ? QString("127.0.0.1") : bind;
+    fwd["local_port"] = localPort->value();
+    fwd["remote_host"] = remoteHost->text().trimmed();
+    fwd["remote_port"] = remotePort->value();
+    fwd["enabled"] = enabled->isChecked();
+    return true;
+}
+
+// Fill (or refresh) a row of the forwards list from its JSON object.
+void setForwardRow(QTreeWidgetItem *item, const QJsonObject &f)
+{
+    QString name = f["name"].toString();
+    item->setText(0, name.isEmpty() ? QString("(unnamed)") : name);
+    item->setText(1, forwardListen(f));
+    item->setText(2, forwardTarget(f));
+    item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+    item->setCheckState(0, f["enabled"].toBool(true) ? Qt::Checked : Qt::Unchecked);
+    item->setToolTip(0, "Checked forwards start when you connect");
+    item->setData(0, Qt::UserRole, f.toVariantMap());
+}
+
+QJsonObject forwardFromRow(const QTreeWidgetItem *item)
+{
+    QJsonObject f = QJsonObject::fromVariantMap(item->data(0, Qt::UserRole).toMap());
+    f["enabled"] = item->checkState(0) == Qt::Checked;
+    return f;
+}
+
+} // namespace
+
 void MainWindow::showConnectionDialog(int editIndex)
 {
     bool isEdit = (editIndex >= 0);
     auto *dlg = new QDialog(this);
     dlg->setWindowTitle(isEdit ? "Edit Connection" : "Add Connection");
-    dlg->resize(450, 320);
+    dlg->resize(560, 560);
     dlg->setModal(true);
 
     auto *form = new QGridLayout(dlg);
@@ -2124,6 +2249,100 @@ void MainWindow::showConnectionDialog(int editIndex)
     form->addWidget(cloudflareCheck, row, 0, 1, 2);
     row++;
 
+    // Local port forwards (ssh -L), started each time the terminal connects.
+    auto *fwdGroup = new QGroupBox("Port Forwarding");
+    auto *fwdLayout = new QVBoxLayout(fwdGroup);
+    auto *fwdHint = new QLabel("Local forwards open a port on this computer and tunnel it "
+                               "through the SSH server. They run while a terminal session is open.");
+    fwdHint->setWordWrap(true);
+    fwdLayout->addWidget(fwdHint);
+
+    auto *fwdTree = new QTreeWidget();
+    fwdTree->setColumnCount(3);
+    fwdTree->setHeaderLabels({"Name", "Local", "Destination"});
+    fwdTree->setRootIsDecorated(false);
+    fwdTree->setUniformRowHeights(true);
+    fwdTree->setSelectionMode(QAbstractItemView::SingleSelection);
+    fwdTree->setMinimumHeight(120);
+    fwdTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    fwdTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    fwdTree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    fwdLayout->addWidget(fwdTree);
+
+    auto *fwdButtons = new QHBoxLayout();
+    auto *fwdAdd = new QPushButton(QIcon::fromTheme("list-add"), "Add");
+    auto *fwdEdit = new QPushButton(QIcon::fromTheme("document-edit"), "Edit");
+    auto *fwdRemove = new QPushButton(QIcon::fromTheme("list-remove"), "Remove");
+    fwdAdd->setToolTip("Add a local port forward");
+    fwdEdit->setToolTip("Edit the selected port forward");
+    fwdRemove->setToolTip("Remove the selected port forward");
+    fwdButtons->addWidget(fwdAdd);
+    fwdButtons->addWidget(fwdEdit);
+    fwdButtons->addWidget(fwdRemove);
+    fwdButtons->addStretch();
+    fwdLayout->addLayout(fwdButtons);
+    form->addWidget(fwdGroup, row, 0, 1, 2);
+    form->setRowStretch(row, 1);
+    row++;
+
+    auto updateFwdButtons = [=]() {
+        bool sel = fwdTree->currentItem() != nullptr;
+        fwdEdit->setEnabled(sel);
+        fwdRemove->setEnabled(sel);
+    };
+    updateFwdButtons();
+    QObject::connect(fwdTree, &QTreeWidget::currentItemChanged, dlg, updateFwdButtons);
+
+    // Reject a second forward on the same listen address and port.
+    auto listenInUse = [=](const QJsonObject &f, QTreeWidgetItem *except) {
+        for (int r = 0; r < fwdTree->topLevelItemCount(); ++r) {
+            QTreeWidgetItem *other = fwdTree->topLevelItem(r);
+            if (other == except) continue;
+            QJsonObject o = forwardFromRow(other);
+            if (o["local_port"].toInt() == f["local_port"].toInt()
+                && o["local_host"].toString() == f["local_host"].toString())
+                return true;
+        }
+        return false;
+    };
+
+    QObject::connect(fwdAdd, &QPushButton::clicked, dlg, [=]() {
+        QJsonObject f;
+        while (editForwardDialog(dlg, f, true)) {
+            if (listenInUse(f, nullptr)) {
+                QMessageBox::warning(dlg, "Port Forward",
+                    "Another forward already listens on " + forwardListen(f) + ".");
+                continue;
+            }
+            auto *item = new QTreeWidgetItem(fwdTree);
+            setForwardRow(item, f);
+            fwdTree->setCurrentItem(item);
+            break;
+        }
+    });
+
+    auto editSelected = [=]() {
+        QTreeWidgetItem *item = fwdTree->currentItem();
+        if (!item) return;
+        QJsonObject f = forwardFromRow(item);
+        while (editForwardDialog(dlg, f, false)) {
+            if (listenInUse(f, item)) {
+                QMessageBox::warning(dlg, "Port Forward",
+                    "Another forward already listens on " + forwardListen(f) + ".");
+                continue;
+            }
+            setForwardRow(item, f);
+            break;
+        }
+    };
+    QObject::connect(fwdEdit, &QPushButton::clicked, dlg, editSelected);
+    QObject::connect(fwdTree, &QTreeWidget::itemDoubleClicked, dlg, editSelected);
+
+    QObject::connect(fwdRemove, &QPushButton::clicked, dlg, [=]() {
+        delete fwdTree->currentItem();
+        updateFwdButtons();
+    });
+
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     form->addWidget(buttons, row, 0, 1, 2);
     QObject::connect(buttons, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
@@ -2151,6 +2370,11 @@ void MainWindow::showConnectionDialog(int editIndex)
             QString keyId = obj["key_pair_id"].toString();
             int keyIdx = m_controller->find_key_combo_index(keyId);
             keyCombo->setCurrentIndex(keyIdx);
+
+            for (const auto &t : obj["tunnels"].toArray()) {
+                auto *item = new QTreeWidgetItem(fwdTree);
+                setForwardRow(item, t.toObject());
+            }
         }
     }
 
@@ -2165,8 +2389,13 @@ void MainWindow::showConnectionDialog(int editIndex)
 
         if (port <= 0 || port > 65535) port = 22;
 
+        QJsonArray tunnels;
+        for (int r = 0; r < fwdTree->topLevelItemCount(); ++r)
+            tunnels.append(forwardFromRow(fwdTree->topLevelItem(r)));
+        QString tunnelsJson = QString::fromUtf8(QJsonDocument(tunnels).toJson(QJsonDocument::Compact));
+
         QString result = m_controller->save_connection(
-            name, host, port, user, useCloudflare, authMethod, keyIndex, editIndex);
+            name, host, port, user, useCloudflare, authMethod, keyIndex, tunnelsJson, editIndex);
         if (!result.isEmpty()) {
             QMessageBox::critical(this, "Error", result);
         } else {
@@ -2927,6 +3156,15 @@ void MainWindow::onPollEvents()
         } else if (type == "error") {
             QString msg = event["message"].toString();
             QMessageBox::warning(this, "SSH Error", msg);
+        } else if (type == "tunnel_established") {
+            statusBar()->showMessage(QString("Port forward '%1' active: %2 \u2192 %3")
+                .arg(event["name"].toString(), event["listen"].toString(),
+                     event["target"].toString()), 10000);
+        } else if (type == "tunnel_failed") {
+            QMessageBox::warning(this, "Port Forward Failed",
+                QString("Port forward '%1' could not listen on %2:\n%3")
+                    .arg(event["name"].toString(), event["listen"].toString(),
+                         event["error"].toString()));
         } else if (type.startsWith("sftp_")) {
             // Route SFTP events to the matching SftpTab
             SftpTab *tab = m_sftpTabs.value(session, nullptr);
