@@ -260,6 +260,7 @@ async fn run_session(
         profile.tunnels.len(),
         profile.name
     );
+    let mut tunnel_tasks = tunnel::TunnelTasks::default();
     for tc in &profile.tunnels {
         if tc.enabled {
             log::info!(
@@ -270,7 +271,10 @@ async fn run_session(
                 tc.remote_host,
                 tc.remote_port
             );
-            tunnel::start_tunnel(session_handle.clone(), tc.clone(), event_tx.clone());
+            tunnel_tasks.insert(
+                tc.id,
+                tunnel::start_tunnel(session_handle.clone(), tc.clone(), event_tx.clone()),
+            );
         }
     }
 
@@ -290,10 +294,14 @@ async fn run_session(
                             .map_err(|e| AppError::Connection(e.to_string()))?;
                     }
                     Ok(SshCommand::StartTunnel(tc)) => {
-                        tunnel::start_tunnel(session_handle.clone(), tc, event_tx.clone());
+                        let id = tc.id;
+                        tunnel_tasks.insert(
+                            id,
+                            tunnel::start_tunnel(session_handle.clone(), tc, event_tx.clone()),
+                        );
                     }
-                    Ok(SshCommand::StopTunnel(_id)) => {
-                        // Tunnel stop is handled via drop of the tunnel task
+                    Ok(SshCommand::StopTunnel(id)) => {
+                        tunnel_tasks.stop(&id);
                     }
                     Ok(SshCommand::Disconnect) | Err(_) => {
                         let _ = channel.eof().await;

@@ -211,27 +211,68 @@ pub fn copy_public_key(state: &SharedState, index: usize) -> Result<String, Stri
 }
 
 /// Save preferences.
-/// Create a tunnel config from dialog values.
-pub fn create_tunnel_config(
-    name: &str,
-    local_host: &str,
-    local_port: u16,
-    remote_host: &str,
-    remote_port: u16,
-    enabled: bool,
-) -> Option<TunnelConfig> {
-    if name.is_empty() {
-        return None;
+/// Parse the port forwards sent by the connection dialog as a JSON array of
+/// `{id, name, local_host, local_port, remote_host, remote_port, enabled}`.
+/// An empty or missing `id` means a new forward.
+pub fn parse_tunnels_json(json: &str) -> Result<Vec<TunnelConfig>, String> {
+    use serde_json::Value;
+
+    if json.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let arr: Vec<Value> =
+        serde_json::from_str(json).map_err(|e| format!("Invalid port forward list: {e}"))?;
+
+    let port = |v: &Value, field: &str| -> Result<u16, String> {
+        v.get(field)
+            .and_then(Value::as_u64)
+            .filter(|p| (1..=65535).contains(p))
+            .map(|p| p as u16)
+            .ok_or_else(|| format!("Port forward has an invalid {}.", field.replace('_', " ")))
+    };
+    let text = |v: &Value, field: &str| -> String {
+        v.get(field).and_then(Value::as_str).unwrap_or("").trim().to_string()
+    };
+
+    let mut out = Vec::with_capacity(arr.len());
+    for v in &arr {
+        let local_port = port(v, "local_port")?;
+        let remote_port = port(v, "remote_port")?;
+        let mut local_host = text(v, "local_host");
+        if local_host.is_empty() {
+            local_host = "127.0.0.1".into();
+        }
+        let remote_host = text(v, "remote_host");
+        if remote_host.is_empty() {
+            return Err("Port forward needs a destination host.".into());
+        }
+        let mut name = text(v, "name");
+        if name.is_empty() {
+            name = format!("{local_port} \u{2192} {remote_host}:{remote_port}");
+        }
+        let id = Uuid::parse_str(&text(v, "id")).unwrap_or_else(|_| Uuid::new_v4());
+        out.push(TunnelConfig {
+            id,
+            name,
+            tunnel_type: crate::models::tunnel::TunnelType::LocalForward,
+            local_host,
+            local_port,
+            remote_host,
+            remote_port,
+            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        });
     }
 
-    Some(TunnelConfig {
-        id: Uuid::new_v4(),
-        name: name.to_string(),
-        tunnel_type: crate::models::tunnel::TunnelType::LocalForward,
-        local_host: local_host.to_string(),
-        local_port,
-        remote_host: remote_host.to_string(),
-        remote_port,
-        enabled,
-    })
+    for (i, a) in out.iter().enumerate() {
+        if out[..i]
+            .iter()
+            .any(|b| b.local_port == a.local_port && b.local_host == a.local_host)
+        {
+            return Err(format!(
+                "Two port forwards listen on {}:{}.",
+                a.local_host, a.local_port
+            ));
+        }
+    }
+    Ok(out)
 }

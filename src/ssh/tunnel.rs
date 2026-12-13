@@ -9,11 +9,14 @@ use crate::app::SshEvent;
 use crate::models::tunnel::TunnelConfig;
 
 /// Start a local port forwarding tunnel in a background Tokio task.
+///
+/// The returned handle owns the listener: abort it to stop the forward and
+/// free the local port.
 pub fn start_tunnel(
     session: Arc<Mutex<client::Handle<crate::ssh::handler::ClientHandler>>>,
     config: TunnelConfig,
     event_tx: async_channel::Sender<SshEvent>,
-) {
+) -> tokio::task::JoinHandle<()> {
     let tunnel_id = config.id;
     tokio::spawn(async move {
         match run_tunnel(session, &config, event_tx.clone()).await {
@@ -24,7 +27,34 @@ pub fn start_tunnel(
                     .await;
             }
         }
-    });
+    })
+}
+
+/// Aborts every running tunnel when dropped, so a session that ends for
+/// any reason (disconnect, EOF, error) releases its local ports.
+#[derive(Default)]
+pub struct TunnelTasks(pub std::collections::HashMap<uuid::Uuid, tokio::task::JoinHandle<()>>);
+
+impl TunnelTasks {
+    pub fn insert(&mut self, id: uuid::Uuid, handle: tokio::task::JoinHandle<()>) {
+        if let Some(old) = self.0.insert(id, handle) {
+            old.abort();
+        }
+    }
+
+    pub fn stop(&mut self, id: &uuid::Uuid) {
+        if let Some(h) = self.0.remove(id) {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for TunnelTasks {
+    fn drop(&mut self) {
+        for (_, h) in self.0.drain() {
+            h.abort();
+        }
+    }
 }
 
 async fn run_tunnel(
