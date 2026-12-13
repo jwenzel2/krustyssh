@@ -96,6 +96,12 @@ const MAIN_WINDOW_H: &str = r#"
 #include <QGroupBox>
 #include <QSpinBox>
 #include <QToolButton>
+#include <QToolTip>
+#include <QPolygonF>
+#include <QPainterPath>
+#include <QPixmap>
+#include <QPainter>
+#include <QFontMetrics>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QShortcut>
@@ -371,6 +377,64 @@ public:
                    other.data(0, NameRole).toString().toLower()) < 0;
     }
 };
+
+// Simple line-art icons for the connection list's action buttons, used only
+// when the system icon theme has none of the preferred names. Drawn in the
+// palette's button text colour so they still match light and dark themes.
+enum class ActionGlyph { Terminal, File, Edit, Trash };
+
+QIcon drawnActionIcon(ActionGlyph glyph)
+{
+    QIcon icon;
+    QColor fg = qApp->palette().color(QPalette::ButtonText);
+    for (int size : {16, 20, 24, 32, 40, 48}) {
+        QPixmap pm(size, size);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.scale(size / 24.0, size / 24.0);
+        QPen pen(fg, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        switch (glyph) {
+        case ActionGlyph::Terminal:
+            p.drawRoundedRect(QRectF(2.5, 4.5, 19, 15), 2, 2);
+            p.drawPolyline(QPolygonF({QPointF(6.5, 9), QPointF(9.5, 12), QPointF(6.5, 15)}));
+            p.drawLine(QPointF(11.5, 15), QPointF(16.5, 15));
+            break;
+        case ActionGlyph::File:
+            p.drawPolygon(QPolygonF({QPointF(5.5, 2.5), QPointF(14, 2.5), QPointF(18.5, 7),
+                                     QPointF(18.5, 21.5), QPointF(5.5, 21.5)}));
+            p.drawPolyline(QPolygonF({QPointF(14, 2.5), QPointF(14, 7), QPointF(18.5, 7)}));
+            p.drawLine(QPointF(8.5, 12), QPointF(15.5, 12));
+            p.drawLine(QPointF(8.5, 15.5), QPointF(15.5, 15.5));
+            break;
+        case ActionGlyph::Edit: {
+            // Pencil
+            p.drawPolygon(QPolygonF({QPointF(15.5, 3.5), QPointF(19.5, 7.5), QPointF(9, 18),
+                                     QPointF(4, 19.5), QPointF(5.5, 14.5)}));
+            p.drawLine(QPointF(13.5, 5.5), QPointF(17.5, 9.5));
+            // Scribble
+            QPainterPath sc;
+            sc.moveTo(11, 21.5);
+            sc.cubicTo(13, 19.5, 14, 23, 16, 21);
+            sc.cubicTo(18, 19, 19, 22.5, 21.5, 20.5);
+            p.drawPath(sc);
+            break;
+        }
+        case ActionGlyph::Trash:
+            p.drawLine(QPointF(3.5, 6.5), QPointF(20.5, 6.5));
+            p.drawPolyline(QPolygonF({QPointF(9, 6.5), QPointF(9.5, 3.5), QPointF(14.5, 3.5), QPointF(15, 6.5)}));
+            p.drawPolygon(QPolygonF({QPointF(5.5, 6.5), QPointF(18.5, 6.5), QPointF(17.3, 21.5), QPointF(6.7, 21.5)}));
+            p.drawLine(QPointF(10, 10), QPointF(10.3, 18));
+            p.drawLine(QPointF(14, 10), QPointF(13.7, 18));
+            break;
+        }
+        p.end();
+        icon.addPixmap(pm);
+    }
+    return icon;
+}
 
 QIcon themedIcon(const char *name, QStyle::StandardPixmap fallback)
 {
@@ -1895,26 +1959,40 @@ void MainWindow::refreshConnectionList()
         subtitleLabel->setStyleSheet(QString("font-size: %1px;").arg(subSize));
 
         auto *buttonRow = new QHBoxLayout();
-        auto *sshBtn = new QPushButton("SSH");
-        auto *sftpBtn = new QPushButton("SFTP");
-        auto *editBtn = new QPushButton("Edit");
-        auto *delBtn = new QPushButton("Del");
+        buttonRow->setSpacing(2);
+        // Icon-only action buttons that follow the system icon theme.
+        // Each name list is tried in order so non-KDE themes still get an icon;
+        // if none resolves, a simple drawn icon is used instead.
+        auto makeAction = [itemWidget, this](const QString &label, const QStringList &iconNames,
+                                             ActionGlyph glyph) {
+            auto *b = new QToolButton(itemWidget);
+            QIcon icon;
+            for (const QString &n : iconNames) {
+                icon = QIcon::fromTheme(n);
+                if (!icon.isNull()) break;
+            }
+            if (icon.isNull()) icon = drawnActionIcon(glyph);
+            b->setIcon(icon);
+            b->setIconSize(QSize(20, 20));
+            b->setToolButtonStyle(Qt::ToolButtonIconOnly);
+            b->setAutoRaise(true);
+            b->setCursor(Qt::PointingHandCursor);
+            b->setToolTip(label);
+            b->setAccessibleName(label);
+            // MainWindow::eventFilter shows the tooltip above the button.
+            b->setProperty("tipAbove", true);
+            b->installEventFilter(this);
+            return b;
+        };
+        auto *sshBtn = makeAction("SSH", {"utilities-terminal", "terminal"}, ActionGlyph::Terminal);
+        auto *sftpBtn = makeAction("SFTP", {"text-x-generic", "document-new"}, ActionGlyph::File);
+        auto *editBtn = makeAction("Edit", {"document-edit", "edit-entry"}, ActionGlyph::Edit);
+        auto *delBtn = makeAction("Delete", {"edit-delete", "user-trash"}, ActionGlyph::Trash);
 
-        sshBtn->setProperty("primary", true);
-        // Override the native style's enforced minimum button width
-        // (Breeze/Fusion reserve ~80px) so these tight action buttons
-        // only take the space their labels need.
-        for (QPushButton *b : {sshBtn, sftpBtn, editBtn, delBtn}) {
-            b->setFixedHeight(24);
-            b->setMinimumWidth(0);
-            QSize hint = b->fontMetrics().size(Qt::TextShowMnemonic, b->text());
-            b->setFixedWidth(hint.width() + 20);
-        }
-
-        connect(sshBtn, &QPushButton::clicked, this, [this, realIndex]() { onConnectSsh(realIndex); });
-        connect(sftpBtn, &QPushButton::clicked, this, [this, realIndex]() { onConnectSftp(realIndex); });
-        connect(editBtn, &QPushButton::clicked, this, [this, realIndex]() { onEditConnection(realIndex); });
-        connect(delBtn, &QPushButton::clicked, this, [this, realIndex]() { onDeleteConnection(realIndex); });
+        connect(sshBtn, &QToolButton::clicked, this, [this, realIndex]() { onConnectSsh(realIndex); });
+        connect(sftpBtn, &QToolButton::clicked, this, [this, realIndex]() { onConnectSftp(realIndex); });
+        connect(editBtn, &QToolButton::clicked, this, [this, realIndex]() { onEditConnection(realIndex); });
+        connect(delBtn, &QToolButton::clicked, this, [this, realIndex]() { onDeleteConnection(realIndex); });
 
         buttonRow->addWidget(sshBtn);
         buttonRow->addWidget(sftpBtn);
@@ -2628,6 +2706,22 @@ void MainWindow::onSearchChanged(const QString &text)
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *event)
 {
+    if (event->type() == QEvent::ToolTip) {
+        auto *w = qobject_cast<QWidget*>(obj);
+        if (w && w->property("tipAbove").toBool()) {
+            // Place the tooltip centred just above the button rather than
+            // below the cursor. QToolTip adds its own offset below the point
+            // it is given, so aim high enough to land above the button.
+            QString tip = w->toolTip();
+            QFontMetrics fm(QToolTip::font());
+            QSize tipSize = fm.size(Qt::TextSingleLine, tip) + QSize(12, 8);
+            QPoint top = w->mapToGlobal(QPoint(w->width() / 2, 0));
+            QPoint pos(top.x() - tipSize.width() / 2 - 2,
+                       top.y() - tipSize.height() - 4 - 16);
+            QToolTip::showText(pos, tip, w);
+            return true;
+        }
+    }
     if (event->type() == QEvent::Resize) {
         auto *term = qobject_cast<QTermWidget*>(obj);
         if (term) {
