@@ -3047,6 +3047,44 @@ void MainWindow::addTerminalTab(const QString &sessionId, const QString &title)
             m_controller->send_ssh_data(sessionId, str);
         });
 
+    // Clipboard: right-click context menu plus Ctrl+Shift+C / Ctrl+Shift+V
+    // (and Shift+Insert) shortcuts. Plain Ctrl+C / Ctrl+V must keep going to
+    // the remote shell. Middle-click pastes the X primary selection natively.
+    term->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(term, &QWidget::customContextMenuRequested, this, [term](const QPoint &pos) {
+        QMenu menu(term);
+        auto *copyAct = menu.addAction(QIcon::fromTheme("edit-copy"), "Copy");
+        copyAct->setShortcut(QKeySequence("Ctrl+Shift+C"));
+        copyAct->setEnabled(!term->selectedText(true).isEmpty());
+        auto *pasteAct = menu.addAction(QIcon::fromTheme("edit-paste"), "Paste");
+        pasteAct->setShortcut(QKeySequence("Ctrl+Shift+V"));
+        pasteAct->setEnabled(!QApplication::clipboard()->text().isEmpty());
+        menu.addSeparator();
+        auto *clearAct = menu.addAction(QIcon::fromTheme("edit-clear"), "Clear Scrollback");
+
+        // Link actions (open URL, copy link address) for whatever is under the cursor
+        QList<QAction*> filterActs = term->filterActions(pos);
+        if (!filterActs.isEmpty()) {
+            menu.addSeparator();
+            menu.addActions(filterActs);
+        }
+
+        QAction *chosen = menu.exec(term->mapToGlobal(pos));
+        if (chosen == copyAct) term->copyClipboard();
+        else if (chosen == pasteAct) term->pasteClipboard();
+        else if (chosen == clearAct) term->clear();
+    });
+
+    auto *copyShortcut = new QShortcut(QKeySequence("Ctrl+Shift+C"), term);
+    copyShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(copyShortcut, &QShortcut::activated, term, &QTermWidget::copyClipboard);
+    auto *pasteShortcut = new QShortcut(QKeySequence("Ctrl+Shift+V"), term);
+    pasteShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(pasteShortcut, &QShortcut::activated, term, &QTermWidget::pasteClipboard);
+    auto *shiftInsShortcut = new QShortcut(QKeySequence("Shift+Insert"), term);
+    shiftInsShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(shiftInsShortcut, &QShortcut::activated, term, &QTermWidget::pasteClipboard);
+
     // Track terminal size changes via event filter and forward to SSH server
     term->installEventFilter(this);
 
@@ -3206,7 +3244,7 @@ extern "C" int krustyssh_run_qt(int argc, char **argv)
 {
     QApplication app(argc, argv);
     app.setApplicationName("krustyssh");
-    app.setApplicationVersion("4.6.0");
+    app.setApplicationVersion("4.7.0");
     app.setDesktopFileName("krustyssh");
 
     // Application icon — try the XDG icon theme first (populated when the
