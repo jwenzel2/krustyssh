@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use crate::error::AppError;
+use crate::models::options::SessionOptions;
 
 static PROJECT_DIRS: OnceLock<ProjectDirs> = OnceLock::new();
 
@@ -72,80 +73,35 @@ pub fn ensure_directories() -> Result<(), AppError> {
     Ok(())
 }
 
-pub const DEFAULT_FONT_FAMILY: &str = "Monospace";
-pub const DEFAULT_FONT_SIZE: u32 = 13;
-pub const DEFAULT_SCROLLBACK_LINES: i64 = 10000;
-pub const DEFAULT_TERMINAL_TYPE: &str = "xterm-256color";
-pub const DEFAULT_TERMINAL_COLOR_SCHEME: &str = "BreezeModified";
 pub const DEFAULT_APP_FONT_FAMILY: &str = "Sans";
 pub const DEFAULT_APP_FONT_SIZE: u32 = 14;
 pub const DEFAULT_BUTTON_FONT_SIZE: u32 = 13;
 pub const DEFAULT_CONNECTION_NAME_FONT_SIZE: u32 = 16;
 pub const DEFAULT_CONNECTION_SUBTITLE_FONT_SIZE: u32 = 10;
-pub const DEFAULT_KEEPALIVE_INTERVAL_SECS: u32 = 30;
-pub const DEFAULT_KEEPALIVE_MAX: u32 = 3;
-pub const DEFAULT_CONNECTION_TIMEOUT_SECS: u32 = 0; // 0 = no inactivity timeout
-pub const DEFAULT_BELL_MODE: u32 = 3; // 0=System, 1=Notify, 2=Visual, 3=None
-pub const DEFAULT_CURSOR_SHAPE: u32 = 0; // 0=Block, 1=Underline, 2=IBeam
-pub const DEFAULT_CURSOR_BLINK: bool = true;
 
-fn default_keepalive_interval_secs() -> u32 { DEFAULT_KEEPALIVE_INTERVAL_SECS }
-fn default_keepalive_max() -> u32 { DEFAULT_KEEPALIVE_MAX }
-fn default_connection_timeout_secs() -> u32 { DEFAULT_CONNECTION_TIMEOUT_SECS }
-fn default_bell_mode() -> u32 { DEFAULT_BELL_MODE }
-fn default_cursor_shape() -> u32 { DEFAULT_CURSOR_SHAPE }
-fn default_cursor_blink() -> bool { DEFAULT_CURSOR_BLINK }
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Application settings. Appearance of the app itself lives at the top
+/// level; everything that shapes a session lives in `session` and can be
+/// overridden per connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub font_family: String,
-    pub font_size: u32,
-    pub scrollback_lines: i64,
-    pub default_terminal_type: String,
-    pub terminal_color_scheme: String,
     pub app_font_family: String,
     pub app_font_size: u32,
     pub button_font_size: u32,
     pub connection_name_font_size: u32,
     pub connection_subtitle_font_size: u32,
-
-    // ── SSH behavior ──
-    #[serde(default = "default_keepalive_interval_secs")]
-    pub keepalive_interval_secs: u32,
-    #[serde(default = "default_keepalive_max")]
-    pub keepalive_max: u32,
-    #[serde(default = "default_connection_timeout_secs")]
-    pub connection_timeout_secs: u32,
-
-    // ── Terminal appearance ──
-    #[serde(default = "default_bell_mode")]
-    pub bell_mode: u32,
-    #[serde(default = "default_cursor_shape")]
-    pub cursor_shape: u32,
-    #[serde(default = "default_cursor_blink")]
-    pub cursor_blink: bool,
+    pub session: SessionOptions,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            font_family: DEFAULT_FONT_FAMILY.into(),
-            font_size: DEFAULT_FONT_SIZE,
-            scrollback_lines: DEFAULT_SCROLLBACK_LINES,
-            default_terminal_type: DEFAULT_TERMINAL_TYPE.into(),
-            terminal_color_scheme: DEFAULT_TERMINAL_COLOR_SCHEME.into(),
             app_font_family: DEFAULT_APP_FONT_FAMILY.into(),
             app_font_size: DEFAULT_APP_FONT_SIZE,
             button_font_size: DEFAULT_BUTTON_FONT_SIZE,
             connection_name_font_size: DEFAULT_CONNECTION_NAME_FONT_SIZE,
             connection_subtitle_font_size: DEFAULT_CONNECTION_SUBTITLE_FONT_SIZE,
-            keepalive_interval_secs: DEFAULT_KEEPALIVE_INTERVAL_SECS,
-            keepalive_max: DEFAULT_KEEPALIVE_MAX,
-            connection_timeout_secs: DEFAULT_CONNECTION_TIMEOUT_SECS,
-            bell_mode: DEFAULT_BELL_MODE,
-            cursor_shape: DEFAULT_CURSOR_SHAPE,
-            cursor_blink: DEFAULT_CURSOR_BLINK,
+            session: SessionOptions::default(),
         }
     }
 }
@@ -153,14 +109,24 @@ impl Default for Settings {
 impl Settings {
     pub fn load() -> Self {
         let path = settings_path();
-        if path.exists() {
-            match std::fs::read_to_string(&path) {
-                Ok(data) => serde_json::from_str(&data).unwrap_or_default(),
-                Err(_) => Self::default(),
-            }
-        } else {
-            Self::default()
+        match std::fs::read_to_string(&path) {
+            Ok(data) => Self::from_json(&data),
+            Err(_) => Self::default(),
         }
+    }
+
+    /// Parse settings, migrating the pre-4.8 flat layout (terminal and
+    /// connection keys at the top level) into `session`.
+    pub fn from_json(data: &str) -> Self {
+        let value: serde_json::Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(_) => return Self::default(),
+        };
+        let mut settings: Settings = serde_json::from_value(value.clone()).unwrap_or_default();
+        if value.get("session").is_none() {
+            migrate_legacy(&value, &mut settings.session);
+        }
+        settings
     }
 
     pub fn save(&self) -> Result<(), AppError> {
@@ -168,5 +134,68 @@ impl Settings {
         let data = serde_json::to_string_pretty(self)?;
         std::fs::write(path, data)?;
         Ok(())
+    }
+}
+
+fn migrate_legacy(v: &serde_json::Value, s: &mut SessionOptions) {
+    let str_of = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    let u32_of = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|n| n as u32);
+
+    if let Some(x) = str_of("font_family") { s.terminal.font_family = x; }
+    if let Some(x) = u32_of("font_size") { s.terminal.font_size = x; }
+    if let Some(x) = v.get("scrollback_lines").and_then(|x| x.as_i64()) { s.terminal.scrollback_lines = x; }
+    if let Some(x) = str_of("terminal_color_scheme") { s.terminal.color_scheme = x; }
+    if let Some(x) = u32_of("cursor_shape") { s.terminal.cursor_shape = x; }
+    if let Some(x) = v.get("cursor_blink").and_then(|x| x.as_bool()) { s.terminal.cursor_blink = x; }
+    if let Some(x) = u32_of("bell_mode") { s.terminal.bell_mode = x; }
+    if let Some(x) = str_of("default_terminal_type") { s.data.terminal_type = x; }
+    if let Some(x) = u32_of("keepalive_interval_secs") { s.connection.keepalive_interval_secs = x; }
+    if let Some(x) = u32_of("keepalive_max") { s.connection.keepalive_max = x; }
+    if let Some(x) = u32_of("connection_timeout_secs") { s.connection.inactivity_timeout_secs = x; }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_flat_legacy_settings() {
+        let legacy = r#"{
+            "font_family": "Hack", "font_size": 15, "scrollback_lines": 500,
+            "default_terminal_type": "vt220", "terminal_color_scheme": "Linux",
+            "app_font_family": "Noto Sans", "app_font_size": 12,
+            "button_font_size": 13, "connection_name_font_size": 16,
+            "connection_subtitle_font_size": 10, "keepalive_interval_secs": 10,
+            "keepalive_max": 5, "connection_timeout_secs": 600, "bell_mode": 2,
+            "cursor_shape": 1, "cursor_blink": false
+        }"#;
+        let s = Settings::from_json(legacy);
+        assert_eq!(s.app_font_family, "Noto Sans");
+        assert_eq!(s.app_font_size, 12);
+        assert_eq!(s.session.terminal.font_family, "Hack");
+        assert_eq!(s.session.terminal.font_size, 15);
+        assert_eq!(s.session.terminal.scrollback_lines, 500);
+        assert_eq!(s.session.terminal.color_scheme, "Linux");
+        assert_eq!(s.session.terminal.bell_mode, 2);
+        assert_eq!(s.session.terminal.cursor_shape, 1);
+        assert!(!s.session.terminal.cursor_blink);
+        assert_eq!(s.session.data.terminal_type, "vt220");
+        assert_eq!(s.session.connection.keepalive_interval_secs, 10);
+        assert_eq!(s.session.connection.keepalive_max, 5);
+        assert_eq!(s.session.connection.inactivity_timeout_secs, 600);
+    }
+
+    #[test]
+    fn nested_settings_round_trip() {
+        let mut s = Settings::default();
+        s.session.terminal.opacity = 80;
+        s.session.data.remote_command = "htop".into();
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(Settings::from_json(&json), s);
+    }
+
+    #[test]
+    fn garbage_falls_back_to_defaults() {
+        assert_eq!(Settings::from_json("not json"), Settings::default());
     }
 }

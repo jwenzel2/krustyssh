@@ -35,6 +35,7 @@ pub mod ffi {
             auth_method: i32,
             key_index: i32,
             tunnels_json: &QString,
+            overrides_json: &QString,
             editing_index: i32,
         ) -> QString;
 
@@ -109,6 +110,18 @@ pub mod ffi {
 
         #[qinvokable]
         fn reset_preferences(self: Pin<&mut AppController>) -> QString;
+
+        #[qinvokable]
+        fn get_preferences_json(self: Pin<&mut AppController>) -> QString;
+
+        #[qinvokable]
+        fn get_default_preferences_json(self: Pin<&mut AppController>) -> QString;
+
+        #[qinvokable]
+        fn get_option_catalog_json(self: Pin<&mut AppController>) -> QString;
+
+        #[qinvokable]
+        fn get_session_options_json(self: Pin<&mut AppController>, session_id: &QString) -> QString;
 
         #[qinvokable]
         fn start_ssh_session(
@@ -198,6 +211,7 @@ use cxx_qt_lib::QString;
 use crate::app::SharedState;
 use crate::config::Settings;
 use crate::models::connection::AuthMethod;
+use crate::models::options::{SessionOptions, SessionOverrides};
 use crate::ui::connection_list;
 use crate::ui::dialogs;
 use crate::ui::types::ConnectionItem;
@@ -216,6 +230,8 @@ struct SessionState {
     sftp_control: Option<Arc<crate::ssh::sftp::TransferControl>>,
     /// Port forwards this session was started with, to label tunnel events.
     tunnels: Vec<crate::models::tunnel::TunnelConfig>,
+    /// Effective options (global defaults + connection overrides).
+    options: SessionOptions,
 }
 
 /// Inner mutable state behind Arc<Mutex> to keep the QObject struct Unpin.
@@ -290,12 +306,21 @@ impl ffi::AppController {
         self: Pin<&mut Self>,
         name: &QString, hostname: &QString, port: i32, username: &QString,
         use_cloudflare: bool, auth_method: i32, key_index: i32, tunnels_json: &QString,
-        editing_index: i32,
+        overrides_json: &QString, editing_index: i32,
     ) -> QString {
         let state = with_state!(self, "Not initialized");
         let tunnels = match dialogs::parse_tunnels_json(&tunnels_json.to_string()) {
             Ok(t) => t,
             Err(e) => return QString::from(&e[..]),
+        };
+        let overrides_str = overrides_json.to_string();
+        let overrides: SessionOverrides = if overrides_str.trim().is_empty() {
+            SessionOverrides::default()
+        } else {
+            match serde_json::from_str(&overrides_str) {
+                Ok(o) => o,
+                Err(e) => return QString::from(&format!("Invalid connection options: {}", e)[..]),
+            }
         };
         let (_, key_ids) = dialogs::build_key_names(&state);
         let (existing_id, existing_created_at) = if editing_index >= 0 {
@@ -308,7 +333,7 @@ impl ffi::AppController {
         match dialogs::save_connection_profile(
             &state, &name.to_string(), &hostname.to_string(), port as u16,
             &username.to_string(), use_cloudflare, auth_method, &key_ids,
-            key_index, tunnels, existing_id, existing_created_at,
+            key_index, tunnels, overrides, existing_id, existing_created_at,
         ) {
             Ok(()) => QString::from(""),
             Err(e) => QString::from(&e[..]),
@@ -449,90 +474,59 @@ impl ffi::AppController {
         }
     }
 
+    /// Single values used by the main window (app font, connection list).
     fn get_setting(self: Pin<&mut Self>, key: &QString) -> QString {
         let state = with_state!(self, "");
         let settings = state.settings.lock().unwrap();
         let key_str = key.to_string();
         let val = match key_str.as_str() {
-            "font_family" => settings.font_family.clone(),
-            "font_size" => settings.font_size.to_string(),
-            "scrollback_lines" => settings.scrollback_lines.to_string(),
-            "default_terminal_type" => settings.default_terminal_type.clone(),
-            "terminal_color_scheme" => settings.terminal_color_scheme.clone(),
             "app_font_family" => settings.app_font_family.clone(),
             "app_font_size" => settings.app_font_size.to_string(),
             "button_font_size" => settings.button_font_size.to_string(),
             "connection_name_font_size" => settings.connection_name_font_size.to_string(),
             "connection_subtitle_font_size" => settings.connection_subtitle_font_size.to_string(),
-            "keepalive_interval_secs" => settings.keepalive_interval_secs.to_string(),
-            "keepalive_max" => settings.keepalive_max.to_string(),
-            "connection_timeout_secs" => settings.connection_timeout_secs.to_string(),
-            "bell_mode" => settings.bell_mode.to_string(),
-            "cursor_shape" => settings.cursor_shape.to_string(),
-            "cursor_blink" => settings.cursor_blink.to_string(),
             _ => String::new(),
         };
         QString::from(&val[..])
     }
 
+    fn get_preferences_json(self: Pin<&mut Self>) -> QString {
+        let state = with_state!(self, "{}");
+        let settings = state.settings.lock().unwrap();
+        QString::from(&serde_json::to_string(&*settings).unwrap_or_else(|_| "{}".into())[..])
+    }
+
+    fn get_default_preferences_json(self: Pin<&mut Self>) -> QString {
+        QString::from(&serde_json::to_string(&Settings::default()).unwrap_or_else(|_| "{}".into())[..])
+    }
+
+    fn get_option_catalog_json(self: Pin<&mut Self>) -> QString {
+        let catalog = serde_json::json!({
+            "algorithms": crate::ssh::algorithms::catalog(),
+            "tty_modes": crate::ssh::forwarding::tty_catalog(),
+        });
+        QString::from(&catalog.to_string()[..])
+    }
+
+    fn get_session_options_json(self: Pin<&mut Self>, session_id: &QString) -> QString {
+        let i = self.rust().inner.lock().unwrap();
+        let opts = match i.sessions.get(&session_id.to_string()) {
+            Some(s) => s.options.clone(),
+            None => i.state.as_ref()
+                .map(|s| s.settings.lock().unwrap().session.clone())
+                .unwrap_or_default(),
+        };
+        QString::from(&serde_json::to_string(&opts).unwrap_or_else(|_| "{}".into())[..])
+    }
+
+    /// Replace all settings with the full nested JSON the dialog sends.
+    /// Missing keys fall back to defaults.
     fn save_preferences_json(self: Pin<&mut Self>, payload: &QString) -> QString {
         let state = with_state!(self, "Not initialized");
-        let payload_str = payload.to_string();
-        let json: serde_json::Value = match serde_json::from_str(&payload_str) {
+        let settings: Settings = match serde_json::from_str(&payload.to_string()) {
             Ok(v) => v,
-            Err(e) => return QString::from(&format!("Invalid JSON: {}", e)[..]),
+            Err(e) => return QString::from(&format!("Invalid preferences: {}", e)[..]),
         };
-
-        let mut settings = state.settings.lock().unwrap().clone();
-        if let Some(v) = json.get("font_family").and_then(|v| v.as_str()) {
-            settings.font_family = v.to_string();
-        }
-        if let Some(v) = json.get("font_size").and_then(|v| v.as_u64()) {
-            settings.font_size = v as u32;
-        }
-        if let Some(v) = json.get("scrollback_lines").and_then(|v| v.as_i64()) {
-            settings.scrollback_lines = v;
-        }
-        if let Some(v) = json.get("default_terminal_type").and_then(|v| v.as_str()) {
-            settings.default_terminal_type = v.to_string();
-        }
-        if let Some(v) = json.get("terminal_color_scheme").and_then(|v| v.as_str()) {
-            settings.terminal_color_scheme = v.to_string();
-        }
-        if let Some(v) = json.get("app_font_family").and_then(|v| v.as_str()) {
-            settings.app_font_family = v.to_string();
-        }
-        if let Some(v) = json.get("app_font_size").and_then(|v| v.as_u64()) {
-            settings.app_font_size = v as u32;
-        }
-        if let Some(v) = json.get("button_font_size").and_then(|v| v.as_u64()) {
-            settings.button_font_size = v as u32;
-        }
-        if let Some(v) = json.get("connection_name_font_size").and_then(|v| v.as_u64()) {
-            settings.connection_name_font_size = v as u32;
-        }
-        if let Some(v) = json.get("connection_subtitle_font_size").and_then(|v| v.as_u64()) {
-            settings.connection_subtitle_font_size = v as u32;
-        }
-        if let Some(v) = json.get("keepalive_interval_secs").and_then(|v| v.as_u64()) {
-            settings.keepalive_interval_secs = v as u32;
-        }
-        if let Some(v) = json.get("keepalive_max").and_then(|v| v.as_u64()) {
-            settings.keepalive_max = v as u32;
-        }
-        if let Some(v) = json.get("connection_timeout_secs").and_then(|v| v.as_u64()) {
-            settings.connection_timeout_secs = v as u32;
-        }
-        if let Some(v) = json.get("bell_mode").and_then(|v| v.as_u64()) {
-            settings.bell_mode = v as u32;
-        }
-        if let Some(v) = json.get("cursor_shape").and_then(|v| v.as_u64()) {
-            settings.cursor_shape = v as u32;
-        }
-        if let Some(v) = json.get("cursor_blink").and_then(|v| v.as_bool()) {
-            settings.cursor_blink = v;
-        }
-
         if let Err(e) = settings.save() {
             return QString::from(&format!("Failed to save: {}", e)[..]);
         }
@@ -563,17 +557,17 @@ impl ffi::AppController {
         let key_passphrase_opt = { let p = key_passphrase.to_string(); if p.is_empty() { None } else { Some(zeroize::Zeroizing::new(p)) } };
         let session_id = uuid::Uuid::new_v4().to_string();
         let (event_tx, event_rx) = async_channel::bounded(256);
-        let terminal_type = state.settings.lock().unwrap().default_terminal_type.clone();
+        let options = SessionOptions::resolve(&state.settings.lock().unwrap().session, &profile.overrides);
 
         let tunnels = profile.tunnels.clone();
         let cmd_tx = crate::ssh::session::spawn_session(
-            profile, password_opt, key_passphrase_opt, terminal_type, 80, 24, event_tx,
+            profile, password_opt, key_passphrase_opt, options.clone(), 80, 24, event_tx,
         );
 
         self.rust().inner.lock().unwrap().sessions.insert(session_id.clone(), SessionState {
             cmd_tx, event_rx, pty_master_fd: None, is_sftp: false,
             sftp_cmd_tx: None, sftp_event_rx: None, host_key_response_tx: None,
-            sftp_conflict_response_tx: None, sftp_control: None, tunnels,
+            sftp_conflict_response_tx: None, sftp_control: None, tunnels, options,
         });
         QString::from(&session_id[..])
     }
@@ -592,9 +586,11 @@ impl ffi::AppController {
         let session_id = uuid::Uuid::new_v4().to_string();
         let (event_tx, event_rx) = async_channel::bounded(256);
         let (sftp_event_tx, sftp_event_rx) = async_channel::bounded(256);
+        let options = SessionOptions::resolve(&state.settings.lock().unwrap().session, &profile.overrides);
 
         let sftp_handle = crate::ssh::sftp::spawn_sftp_session(
             profile,
+            options.clone(),
             password_opt,
             key_passphrase_opt,
             event_tx,
@@ -606,7 +602,7 @@ impl ffi::AppController {
             cmd_tx: dummy_cmd_tx, event_rx, pty_master_fd: None, is_sftp: true,
             sftp_cmd_tx: Some(sftp_handle.cmd_tx), sftp_event_rx: Some(sftp_event_rx),
             host_key_response_tx: None, sftp_conflict_response_tx: None,
-            sftp_control: Some(sftp_handle.control), tunnels: Vec::new(),
+            sftp_control: Some(sftp_handle.control), tunnels: Vec::new(), options,
         });
         QString::from(&session_id[..])
     }

@@ -9,7 +9,7 @@ The UI is Qt Widgets driven from Rust through [cxx-qt](https://github.com/KDAB/c
 ## Features
 
 - **Saved connections** with name, host, port, username, and authentication by password, public key, or both. Passwords are asked for at connect time and are not saved.
-- **Tabbed SSH terminals** using QTermWidget, with configurable font, font size, scrollback, `$TERM`, color scheme, and cursor shape and blink.
+- **Tabbed SSH terminals** using QTermWidget.
 - **Dual-pane SFTP window** in the style of a desktop FTP client:
   - local and remote file panes with sizes, types, dates, permissions, and owners
   - upload and download by button, context menu, or drag and drop
@@ -20,7 +20,15 @@ The UI is Qt Widgets driven from Rust through [cxx-qt](https://github.com/KDAB/c
 - **Host key verification** with a prompt showing the fingerprint for new or changed hosts.
 - **Cloudflare Tunnel**: connections can go through `cloudflared access ssh` (requires `cloudflared` on your `PATH`, in `/usr/bin`, `/usr/local/bin`, `/snap/bin`, or `~/.local/bin`).
 - **Connection backup and restore** to and from a JSON file.
-- **Preferences** for terminal appearance, keepalive and inactivity timeout, and UI font sizes.
+- **PuTTY-style preferences** in a category tree. Every section except Appearance can also be overridden per connection, under that connection's own settings:
+  - *Appearance*: UI font and size, sidebar button size, connection list text sizes
+  - *Terminal*: font, color scheme, background opacity, cursor shape and blink, scroll bar position, margin, bold-as-bright, line drawing
+  - *Terminal > Behaviour*: scrollback, bell (none, system beep, visual flash, or tab highlight and notification), key bindings, word characters for selection, multi-line paste confirmation, trimming pasted newlines, OSC 8 hyperlinks
+  - *Connection*: connect timeout, keepalive interval and limit, inactivity timeout, TCP_NODELAY, rekey time and data limits
+  - *SSH*: compression, plus ordered and checkable lists of key exchange, cipher, MAC, and host key algorithms (weak ones are off by default)
+  - *SSH > Data*: `$TERM`, environment variables, a remote command to run instead of a shell, channel window and packet size
+  - *SSH > TTY modes*: terminal modes sent with the pty request
+  - *SSH > Forwarding*: SSH agent forwarding (through `$SSH_AUTH_SOCK`) and X11 forwarding (uses the cookie from `xauth`)
 
 ## Requirements
 
@@ -123,8 +131,9 @@ krustyssh/
 │   ├── config.rs         # Config and data paths
 │   ├── error.rs          # Error types
 │   ├── keys/             # Key generation and encrypted key storage
-│   ├── models/           # Connection, key, and tunnel models
-│   ├── ssh/              # SSH sessions, SFTP, host keys, Cloudflare Tunnel
+│   ├── models/           # Connection, key, tunnel, and session option models
+│   ├── ssh/              # SSH sessions, SFTP, host keys, algorithms, agent/X11
+│   │                     # forwarding, Cloudflare Tunnel
 │   ├── storage/          # Saved connection profiles
 │   └── ui/               # cxx-qt bridge between Rust and the Qt UI
 ├── packaging/

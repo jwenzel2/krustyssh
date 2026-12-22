@@ -117,6 +117,10 @@ const MAIN_WINDOW_H: &str = r#"
 #include <QHash>
 #include <QFontDatabase>
 #include <QRadioButton>
+#include <QTableWidget>
+#include <QScrollArea>
+#include <QSignalBlocker>
+#include <QTabBar>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
@@ -382,7 +386,7 @@ public:
 // Simple line-art icons for the connection list's action buttons, used only
 // when the system icon theme has none of the preferred names. Drawn in the
 // palette's button text colour so they still match light and dark themes.
-enum class ActionGlyph { Terminal, File, Edit, Trash };
+enum class ActionGlyph { Terminal, Folder, Edit, Trash };
 
 QIcon drawnActionIcon(ActionGlyph glyph)
 {
@@ -403,13 +407,24 @@ QIcon drawnActionIcon(ActionGlyph glyph)
             p.drawPolyline(QPolygonF({QPointF(6.5, 9), QPointF(9.5, 12), QPointF(6.5, 15)}));
             p.drawLine(QPointF(11.5, 15), QPointF(16.5, 15));
             break;
-        case ActionGlyph::File:
-            p.drawPolygon(QPolygonF({QPointF(5.5, 2.5), QPointF(14, 2.5), QPointF(18.5, 7),
-                                     QPointF(18.5, 21.5), QPointF(5.5, 21.5)}));
-            p.drawPolyline(QPolygonF({QPointF(14, 2.5), QPointF(14, 7), QPointF(18.5, 7)}));
-            p.drawLine(QPointF(8.5, 12), QPointF(15.5, 12));
-            p.drawLine(QPointF(8.5, 15.5), QPointF(15.5, 15.5));
+        case ActionGlyph::Folder: {
+            // Folder with a tab on the top-left
+            QPainterPath f;
+            f.moveTo(2.5, 6);
+            f.quadTo(2.5, 4.5, 4, 4.5);
+            f.lineTo(9, 4.5);
+            f.lineTo(11, 7);
+            f.lineTo(20, 7);
+            f.quadTo(21.5, 7, 21.5, 8.5);
+            f.lineTo(21.5, 18);
+            f.quadTo(21.5, 19.5, 20, 19.5);
+            f.lineTo(4, 19.5);
+            f.quadTo(2.5, 19.5, 2.5, 18);
+            f.closeSubpath();
+            p.drawPath(f);
+            p.drawLine(QPointF(2.5, 10), QPointF(21.5, 10));
             break;
+        }
         case ActionGlyph::Edit: {
             // Pencil
             p.drawPolygon(QPolygonF({QPointF(15.5, 3.5), QPointF(19.5, 7.5), QPointF(9, 18),
@@ -441,6 +456,19 @@ QIcon themedIcon(const char *name, QStyle::StandardPixmap fallback)
 {
     return QIcon::fromTheme(QString::fromLatin1(name), qApp->style()->standardIcon(fallback));
 }
+
+// First icon-theme name that resolves, else the drawn glyph.
+QIcon actionIcon(const QStringList &iconNames, ActionGlyph glyph)
+{
+    for (const QString &n : iconNames) {
+        QIcon icon = QIcon::fromTheme(n);
+        if (!icon.isNull()) return icon;
+    }
+    return drawnActionIcon(glyph);
+}
+
+QIcon sftpIcon() { return actionIcon({"folder-remote", "folder-network", "folder"}, ActionGlyph::Folder); }
+QIcon terminalIcon() { return actionIcon({"utilities-terminal", "terminal"}, ActionGlyph::Terminal); }
 
 struct TypeInfo {
     QIcon icon;
@@ -1901,6 +1929,9 @@ void MainWindow::setupUi()
     m_tabWidget->setTabsClosable(true);
     m_tabWidget->setMovable(true);
     connect(m_tabWidget, &QTabWidget::tabCloseRequested, this, &MainWindow::onTabCloseRequested);
+    connect(m_tabWidget, &QTabWidget::currentChanged, this, [this](int idx) {
+        if (idx >= 0) m_tabWidget->tabBar()->setTabTextColor(idx, QColor());
+    });
 
     auto *emptyLabel = new QLabel("No active sessions.\nConnect to a server using the sidebar.");
     emptyLabel->setAlignment(Qt::AlignCenter);
@@ -1930,6 +1961,14 @@ void MainWindow::applyAppFont()
     if (size <= 0) size = 14;
     QFont f(family, size);
     qApp->setFont(f);
+
+    // Sidebar buttons (Key Manager, Preferences, Backup/Restore) get their own size.
+    int buttonSize = m_controller->get_setting("button_font_size").toInt();
+    if (buttonSize > 0 && m_splitter && m_splitter->count() > 0) {
+        QFont bf(family, buttonSize);
+        for (auto *b : m_splitter->widget(0)->findChildren<QPushButton *>())
+            b->setFont(bf);
+    }
 }
 
 void MainWindow::refreshConnectionList()
@@ -1967,13 +2006,7 @@ void MainWindow::refreshConnectionList()
         auto makeAction = [itemWidget, this](const QString &label, const QStringList &iconNames,
                                              ActionGlyph glyph) {
             auto *b = new QToolButton(itemWidget);
-            QIcon icon;
-            for (const QString &n : iconNames) {
-                icon = QIcon::fromTheme(n);
-                if (!icon.isNull()) break;
-            }
-            if (icon.isNull()) icon = drawnActionIcon(glyph);
-            b->setIcon(icon);
+            b->setIcon(actionIcon(iconNames, glyph));
             b->setIconSize(QSize(20, 20));
             b->setToolButtonStyle(Qt::ToolButtonIconOnly);
             b->setAutoRaise(true);
@@ -1986,7 +2019,7 @@ void MainWindow::refreshConnectionList()
             return b;
         };
         auto *sshBtn = makeAction("SSH", {"utilities-terminal", "terminal"}, ActionGlyph::Terminal);
-        auto *sftpBtn = makeAction("SFTP", {"text-x-generic", "document-new"}, ActionGlyph::File);
+        auto *sftpBtn = makeAction("SFTP", {"folder-remote", "folder-network", "folder"}, ActionGlyph::Folder);
         auto *editBtn = makeAction("Edit", {"document-edit", "edit-entry"}, ActionGlyph::Edit);
         auto *delBtn = makeAction("Delete", {"edit-delete", "user-trash"}, ActionGlyph::Trash);
 
@@ -2197,15 +2230,722 @@ QJsonObject forwardFromRow(const QTreeWidgetItem *item)
 
 } // namespace
 
+// ─────────────────────── Session options editor ───────────────────────
+// Builds the PuTTY-style option pages shared by Preferences (global
+// defaults) and the connection editor (per-connection overrides). Each page
+// belongs to one section of SessionOptions (terminal, connection,
+// algorithms, data, forwarding). In override mode every page starts with an
+// "Override global defaults" checkbox; the checkboxes of one section stay in
+// step, and a section left unchecked is saved as "use the global value".
+
+struct OptionPage {
+    QString path;     // tree path, e.g. "SSH/Ciphers"
+    QString section;  // SessionOptions section the page edits
+    QWidget *widget;
+};
+
+namespace {
+
+QSpinBox *makeSpin(int min, int max, const QString &suffix = QString(),
+                   const QString &special = QString())
+{
+    auto *s = new QSpinBox();
+    s->setRange(min, max);
+    if (!suffix.isEmpty()) s->setSuffix(suffix);
+    if (!special.isEmpty()) s->setSpecialValueText(special);
+    return s;
+}
+
+void selectData(QComboBox *combo, const QVariant &value)
+{
+    int idx = combo->findData(value);
+    if (idx >= 0) combo->setCurrentIndex(idx);
+}
+
+QLabel *noteLabel(const QString &text)
+{
+    auto *l = new QLabel(text);
+    l->setWordWrap(true);
+    l->setEnabled(false);
+    return l;
+}
+
+// Ordered, checkable algorithm list with Up/Down buttons.
+struct AlgoList {
+    QWidget *widget = nullptr;
+    QListWidget *list = nullptr;
+    QJsonArray catalog; // [{name,label,weak}]
+
+    explicit AlgoList(const QJsonArray &cat) : catalog(cat)
+    {
+        widget = new QWidget();
+        auto *row = new QHBoxLayout(widget);
+        row->setContentsMargins(0, 0, 0, 0);
+        list = new QListWidget();
+        list->setSelectionMode(QAbstractItemView::SingleSelection);
+        row->addWidget(list, 1);
+        auto *col = new QVBoxLayout();
+        auto *up = new QPushButton(QIcon::fromTheme("go-up"), "Up");
+        auto *down = new QPushButton(QIcon::fromTheme("go-down"), "Down");
+        col->addWidget(up);
+        col->addWidget(down);
+        col->addStretch();
+        row->addLayout(col);
+        QListWidget *l = list;
+        auto move = [l](int delta) {
+            int r = l->currentRow();
+            int to = r + delta;
+            if (r < 0 || to < 0 || to >= l->count()) return;
+            QListWidgetItem *it = l->takeItem(r);
+            l->insertItem(to, it);
+            l->setCurrentRow(to);
+        };
+        QObject::connect(up, &QPushButton::clicked, widget, [move]() { move(-1); });
+        QObject::connect(down, &QPushButton::clicked, widget, [move]() { move(1); });
+    }
+
+    QJsonObject info(const QString &name) const
+    {
+        for (const auto &v : catalog)
+            if (v.toObject()["name"].toString() == name) return v.toObject();
+        return QJsonObject();
+    }
+
+    void addItem(const QString &name, bool enabled)
+    {
+        QJsonObject meta = info(name);
+        if (meta.isEmpty()) return; // not supported by this build
+        bool weak = meta["weak"].toBool();
+        QString text = meta["label"].toString();
+        if (weak) text += "  (weak)";
+        auto *it = new QListWidgetItem(text);
+        it->setData(Qt::UserRole, name);
+        it->setToolTip(weak ? name + " — considered weak; enable only for old servers" : name);
+        if (weak) it->setIcon(QIcon::fromTheme("dialog-warning"));
+        it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
+        it->setCheckState(enabled ? Qt::Checked : Qt::Unchecked);
+        list->addItem(it);
+    }
+
+    void load(const QJsonArray &entries)
+    {
+        list->clear();
+        QSet<QString> seen;
+        for (const auto &v : entries) {
+            QJsonObject e = v.toObject();
+            QString n = e["name"].toString();
+            if (seen.contains(n)) continue;
+            seen.insert(n);
+            addItem(n, e["enabled"].toBool());
+        }
+        // Algorithms the saved list does not mention go last, disabled.
+        for (const auto &v : catalog) {
+            QString n = v.toObject()["name"].toString();
+            if (!seen.contains(n)) addItem(n, false);
+        }
+    }
+
+    QJsonArray save() const
+    {
+        QJsonArray out;
+        for (int i = 0; i < list->count(); ++i) {
+            QJsonObject e;
+            e["name"] = list->item(i)->data(Qt::UserRole).toString();
+            e["enabled"] = list->item(i)->checkState() == Qt::Checked;
+            out.append(e);
+        }
+        return out;
+    }
+};
+
+// Two-column table with Add/Remove. If `names` is non-empty the first
+// column is a fixed choice from it (used for TTY modes).
+struct PairTable {
+    QWidget *widget = nullptr;
+    QTableWidget *table = nullptr;
+    QStringList names;
+    QStringList descriptions;
+
+    PairTable(const QString &keyHeader, const QString &valueHeader,
+              const QStringList &choices = QStringList(),
+              const QStringList &choiceTips = QStringList())
+        : names(choices), descriptions(choiceTips)
+    {
+        widget = new QWidget();
+        auto *col = new QVBoxLayout(widget);
+        col->setContentsMargins(0, 0, 0, 0);
+        table = new QTableWidget(0, 2);
+        table->setHorizontalHeaderLabels({keyHeader, valueHeader});
+        table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+        table->verticalHeader()->setVisible(false);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setMinimumHeight(160);
+        col->addWidget(table, 1);
+        auto *row = new QHBoxLayout();
+        auto *add = new QPushButton(QIcon::fromTheme("list-add"), "Add");
+        auto *remove = new QPushButton(QIcon::fromTheme("list-remove"), "Remove");
+        row->addWidget(add);
+        row->addWidget(remove);
+        row->addStretch();
+        col->addLayout(row);
+        QObject::connect(add, &QPushButton::clicked, widget, [this]() {
+            addRow(QString(), QString());
+            table->setCurrentCell(table->rowCount() - 1, names.isEmpty() ? 0 : 1);
+            if (names.isEmpty()) table->editItem(table->item(table->rowCount() - 1, 0));
+        });
+        QObject::connect(remove, &QPushButton::clicked, widget, [this]() {
+            int r = table->currentRow();
+            if (r >= 0) table->removeRow(r);
+        });
+    }
+
+    void addRow(const QString &key, const QString &value)
+    {
+        int r = table->rowCount();
+        table->insertRow(r);
+        if (names.isEmpty()) {
+            table->setItem(r, 0, new QTableWidgetItem(key));
+        } else {
+            auto *combo = new QComboBox();
+            for (int i = 0; i < names.size(); ++i) {
+                combo->addItem(names[i]);
+                if (i < descriptions.size()) combo->setItemData(i, descriptions[i], Qt::ToolTipRole);
+            }
+            int idx = combo->findText(key, Qt::MatchFixedString);
+            combo->setCurrentIndex(idx >= 0 ? idx : 0);
+            table->setCellWidget(r, 0, combo);
+        }
+        table->setItem(r, 1, new QTableWidgetItem(value));
+    }
+
+    QString keyAt(int r) const
+    {
+        if (names.isEmpty()) {
+            auto *it = table->item(r, 0);
+            return it ? it->text().trimmed() : QString();
+        }
+        auto *combo = qobject_cast<QComboBox *>(table->cellWidget(r, 0));
+        return combo ? combo->currentText() : QString();
+    }
+
+    QString valueAt(int r) const
+    {
+        auto *it = table->item(r, 1);
+        return it ? it->text() : QString();
+    }
+
+    void clear() { table->setRowCount(0); }
+};
+
+} // namespace
+
+class SessionOptionsEditor {
+public:
+    SessionOptionsEditor(QWidget *owner, const QJsonObject &catalog, bool overrideMode)
+        : m_owner(owner), m_overrideMode(overrideMode)
+    {
+        buildTerminal();
+        buildConnection();
+        buildAlgorithms(catalog["algorithms"].toObject());
+        buildData(catalog["tty_modes"].toArray());
+        buildForwarding();
+    }
+
+    QList<OptionPage> pages() const { return m_pages; }
+
+    // `global` is the full global session object; `overrides` holds the
+    // sections this connection overrides (empty in Preferences).
+    void load(const QJsonObject &global, const QJsonObject &overrides = QJsonObject())
+    {
+        for (const QString &sec : m_loaders.keys()) {
+            bool over = overrides.contains(sec) && overrides[sec].isObject();
+            m_loaders[sec](over ? overrides[sec].toObject() : global[sec].toObject());
+            setOverridden(sec, over);
+        }
+    }
+
+    // Every section, for Preferences.
+    QJsonObject sessionJson() const
+    {
+        QJsonObject o;
+        for (const QString &sec : m_savers.keys()) o[sec] = m_savers[sec]();
+        return o;
+    }
+
+    // Only the sections ticked "override", for the connection editor.
+    QJsonObject overridesJson() const
+    {
+        QJsonObject o;
+        for (const QString &sec : m_savers.keys())
+            if (isOverridden(sec)) o[sec] = m_savers[sec]();
+        return o;
+    }
+
+private:
+    QWidget *m_owner;
+    bool m_overrideMode;
+    QList<OptionPage> m_pages;
+    QMap<QString, std::function<void(const QJsonObject &)>> m_loaders;
+    QMap<QString, std::function<QJsonObject()>> m_savers;
+    QMap<QString, QList<QCheckBox *>> m_overrideChecks;
+    QMap<QString, QList<QWidget *>> m_bodies;
+
+    bool isOverridden(const QString &sec) const
+    {
+        if (!m_overrideMode) return true;
+        const auto checks = m_overrideChecks.value(sec);
+        return !checks.isEmpty() && checks.first()->isChecked();
+    }
+
+    void setOverridden(const QString &sec, bool on)
+    {
+        for (QCheckBox *c : m_overrideChecks.value(sec)) {
+            QSignalBlocker block(c);
+            c->setChecked(on);
+        }
+        for (QWidget *b : m_bodies.value(sec)) b->setEnabled(!m_overrideMode || on);
+    }
+
+    // Create a page and return the form layout for its body.
+    QFormLayout *addPage(const QString &path, const QString &section, const QString &title,
+                         const QString &blurb = QString())
+    {
+        auto *page = new QWidget();
+        auto *outer = new QVBoxLayout(page);
+        auto *heading = new QLabel(title);
+        QFont hf = heading->font();
+        hf.setBold(true);
+        hf.setPointSizeF(hf.pointSizeF() * 1.15);
+        heading->setFont(hf);
+        outer->addWidget(heading);
+        if (!blurb.isEmpty()) outer->addWidget(noteLabel(blurb));
+
+        if (m_overrideMode) {
+            auto *check = new QCheckBox("Override global defaults for this connection");
+            outer->addWidget(check);
+            m_overrideChecks[section].append(check);
+            QObject::connect(check, &QCheckBox::toggled, m_owner, [this, section](bool on) {
+                setOverridden(section, on);
+            });
+        }
+
+        auto *body = new QWidget();
+        auto *form = new QFormLayout(body);
+        form->setContentsMargins(0, 6, 0, 0);
+        form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        outer->addWidget(body, 1);
+        m_bodies[section].append(body);
+
+        auto *scroll = new QScrollArea();
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidget(page);
+        m_pages.append({path, section, scroll});
+        return form;
+    }
+
+    // ── Terminal ──
+    void buildTerminal()
+    {
+        auto *f = addPage("Terminal", "terminal", "Terminal appearance",
+                          "Fonts, colours and cursor for terminal tabs. Changes apply to new tabs.");
+
+        auto *font = new QFontComboBox();
+        font->setFontFilters(QFontComboBox::MonospacedFonts);
+        f->addRow("Font:", font);
+        auto *fontSize = makeSpin(6, 72, " pt");
+        f->addRow("Font size:", fontSize);
+
+        auto *scheme = new QComboBox();
+        QStringList schemes = QTermWidget::availableColorSchemes();
+        schemes.sort();
+        scheme->addItems(schemes);
+        f->addRow("Colour scheme:", scheme);
+
+        auto *opacity = makeSpin(10, 100, " %");
+        opacity->setToolTip("Background opacity. Needs a compositing window manager.");
+        f->addRow("Background opacity:", opacity);
+
+        auto *cursorShape = new QComboBox();
+        cursorShape->addItem("Block", 0);
+        cursorShape->addItem("Underline", 1);
+        cursorShape->addItem("I-Beam", 2);
+        f->addRow("Cursor shape:", cursorShape);
+        auto *cursorBlink = new QCheckBox("Blinking cursor");
+        f->addRow("", cursorBlink);
+
+        auto *scrollbar = new QComboBox();
+        scrollbar->addItem("Right", 2);
+        scrollbar->addItem("Left", 1);
+        scrollbar->addItem("Hidden", 0);
+        f->addRow("Scroll bar:", scrollbar);
+        auto *margin = makeSpin(0, 64, " px");
+        f->addRow("Margin:", margin);
+        auto *boldIntense = new QCheckBox("Show bold text in bright colours");
+        f->addRow("", boldIntense);
+        auto *lineChars = new QCheckBox("Draw line and box characters natively");
+        f->addRow("", lineChars);
+
+        auto *b = addPage("Terminal/Behaviour", "terminal", "Terminal behaviour");
+        auto *scrollback = makeSpin(0, 1000000, " lines", "None");
+        scrollback->setSingleStep(1000);
+        b->addRow("Scrollback:", scrollback);
+
+        auto *bell = new QComboBox();
+        bell->addItem("None", 3);
+        bell->addItem("System beep", 0);
+        bell->addItem("Visual flash", 2);
+        bell->addItem("Highlight tab and notify", 1);
+        b->addRow("Bell:", bell);
+
+        auto *keyBindings = new QComboBox();
+        keyBindings->addItem("(Default)", QString());
+        QStringList kbs = QTermWidget::availableKeyBindings();
+        kbs.sort();
+        for (const QString &k : kbs) keyBindings->addItem(k, k);
+        keyBindings->setToolTip("Keyboard layout that decides what Backspace, Home, End, function keys etc. send.");
+        b->addRow("Key bindings:", keyBindings);
+
+        auto *wordChars = new QLineEdit();
+        wordChars->setToolTip("Besides letters and digits, these characters count as part of a word when double-click selecting.");
+        b->addRow("Word characters:", wordChars);
+
+        auto *confirmPaste = new QCheckBox("Confirm before pasting multiple lines");
+        b->addRow("", confirmPaste);
+        auto *trimPaste = new QCheckBox("Trim trailing newlines when pasting");
+        b->addRow("", trimPaste);
+        auto *osc8 = new QCheckBox("Enable OSC 8 hyperlinks");
+        b->addRow("", osc8);
+        auto *linkTips = new QCheckBox("Show link tooltips");
+        b->addRow("", linkTips);
+
+        m_loaders["terminal"] = [=](const QJsonObject &o) {
+            font->setCurrentFont(QFont(o["font_family"].toString("Monospace")));
+            fontSize->setValue(o["font_size"].toInt(13));
+            int si = scheme->findText(o["color_scheme"].toString());
+            if (si < 0) si = scheme->findText("BreezeModified");
+            if (si < 0) si = scheme->findText("Linux");
+            if (si >= 0) scheme->setCurrentIndex(si);
+            opacity->setValue(o["opacity"].toInt(100));
+            selectData(cursorShape, o["cursor_shape"].toInt(0));
+            cursorBlink->setChecked(o["cursor_blink"].toBool(true));
+            selectData(scrollbar, o["scrollbar_position"].toInt(2));
+            margin->setValue(o["margin"].toInt(1));
+            boldIntense->setChecked(o["bold_intense"].toBool(true));
+            lineChars->setChecked(o["draw_line_chars"].toBool(true));
+            scrollback->setValue((int)o["scrollback_lines"].toDouble(10000));
+            selectData(bell, o["bell_mode"].toInt(3));
+            selectData(keyBindings, o["key_bindings"].toString());
+            wordChars->setText(o["word_characters"].toString(":@-./_~"));
+            confirmPaste->setChecked(o["confirm_multiline_paste"].toBool(false));
+            trimPaste->setChecked(o["trim_pasted_newlines"].toBool(false));
+            osc8->setChecked(o["osc8_links"].toBool(true));
+            linkTips->setChecked(o["link_tooltips"].toBool(true));
+        };
+        m_savers["terminal"] = [=]() {
+            QJsonObject o;
+            o["font_family"] = font->currentFont().family();
+            o["font_size"] = fontSize->value();
+            o["color_scheme"] = scheme->currentText();
+            o["opacity"] = opacity->value();
+            o["cursor_shape"] = cursorShape->currentData().toInt();
+            o["cursor_blink"] = cursorBlink->isChecked();
+            o["scrollbar_position"] = scrollbar->currentData().toInt();
+            o["margin"] = margin->value();
+            o["bold_intense"] = boldIntense->isChecked();
+            o["draw_line_chars"] = lineChars->isChecked();
+            o["scrollback_lines"] = scrollback->value();
+            o["bell_mode"] = bell->currentData().toInt();
+            o["key_bindings"] = keyBindings->currentData().toString();
+            o["word_characters"] = wordChars->text();
+            o["confirm_multiline_paste"] = confirmPaste->isChecked();
+            o["trim_pasted_newlines"] = trimPaste->isChecked();
+            o["osc8_links"] = osc8->isChecked();
+            o["link_tooltips"] = linkTips->isChecked();
+            return o;
+        };
+    }
+
+    // ── Connection ──
+    void buildConnection()
+    {
+        auto *f = addPage("Connection", "connection", "Connection",
+                          "How the TCP connection is opened and kept alive. Applies to new sessions.");
+        auto *connectTimeout = makeSpin(0, 600, " s", "Wait indefinitely");
+        f->addRow("Connect timeout:", connectTimeout);
+        auto *keepalive = makeSpin(0, 3600, " s", "Disabled");
+        keepalive->setToolTip("Send a keepalive when nothing has been received for this long.");
+        f->addRow("Keepalive interval:", keepalive);
+        auto *keepaliveMax = makeSpin(1, 100);
+        keepaliveMax->setToolTip("Disconnect after this many unanswered keepalives.");
+        f->addRow("Max missed keepalives:", keepaliveMax);
+        auto *inactivity = makeSpin(0, 86400, " s", "Disabled");
+        inactivity->setToolTip("Close the connection after this long with no traffic at all.");
+        f->addRow("Inactivity timeout:", inactivity);
+        auto *nodelay = new QCheckBox("Disable Nagle's algorithm (TCP_NODELAY)");
+        nodelay->setToolTip("Send keystrokes immediately instead of batching small packets.");
+        f->addRow("", nodelay);
+
+        auto *rekeyGroup = new QGroupBox("Key re-exchange");
+        auto *rf = new QFormLayout(rekeyGroup);
+        auto *rekeyTime = makeSpin(1, 1440, " min");
+        rf->addRow("Max time before rekey:", rekeyTime);
+        auto *rekeyData = makeSpin(1, 1024, " MiB");
+        rf->addRow("Max data before rekey:", rekeyData);
+        f->addRow(rekeyGroup);
+
+        m_loaders["connection"] = [=](const QJsonObject &o) {
+            connectTimeout->setValue(o["connect_timeout_secs"].toInt(30));
+            keepalive->setValue(o["keepalive_interval_secs"].toInt(30));
+            keepaliveMax->setValue(qMax(1, o["keepalive_max"].toInt(3)));
+            inactivity->setValue(o["inactivity_timeout_secs"].toInt(0));
+            nodelay->setChecked(o["tcp_nodelay"].toBool(true));
+            rekeyTime->setValue(o["rekey_time_mins"].toInt(60));
+            rekeyData->setValue(o["rekey_data_mb"].toInt(1024));
+        };
+        m_savers["connection"] = [=]() {
+            QJsonObject o;
+            o["connect_timeout_secs"] = connectTimeout->value();
+            o["keepalive_interval_secs"] = keepalive->value();
+            o["keepalive_max"] = keepaliveMax->value();
+            o["inactivity_timeout_secs"] = inactivity->value();
+            o["tcp_nodelay"] = nodelay->isChecked();
+            o["rekey_time_mins"] = rekeyTime->value();
+            o["rekey_data_mb"] = rekeyData->value();
+            return o;
+        };
+    }
+
+    // ── Algorithms ──
+    void buildAlgorithms(const QJsonObject &cat)
+    {
+        auto *f = addPage("SSH", "algorithms", "SSH protocol",
+                          "Algorithm preferences are tried in order; the first one the server also "
+                          "supports is used. Weak algorithms are off by default — enable them only "
+                          "for servers that support nothing better.");
+        auto *compression = new QCheckBox("Enable compression (zlib)");
+        compression->setToolTip("Helps on slow links; costs CPU on fast ones.");
+        f->addRow("", compression);
+
+        struct Spec { const char *key; const char *path; const char *title; };
+        const Spec specs[] = {
+            {"kex", "SSH/Key exchange", "Key exchange algorithms"},
+            {"cipher", "SSH/Ciphers", "Encryption ciphers"},
+            {"mac", "SSH/MACs", "Message authentication codes"},
+            {"host_key", "SSH/Host keys", "Host key algorithms"},
+        };
+        QMap<QString, std::shared_ptr<AlgoList>> lists;
+        for (const Spec &s : specs) {
+            auto *pf = addPage(s.path, "algorithms", s.title,
+                               "Tick to allow; reorder with Up/Down. The top entry is preferred.");
+            auto list = std::make_shared<AlgoList>(cat[s.key].toArray());
+            pf->addRow(list->widget);
+            lists[s.key] = list;
+        }
+
+        m_loaders["algorithms"] = [=](const QJsonObject &o) {
+            compression->setChecked(o["compression"].toBool(false));
+            for (auto it = lists.begin(); it != lists.end(); ++it)
+                it.value()->load(o[it.key()].toArray());
+        };
+        m_savers["algorithms"] = [=]() {
+            QJsonObject o;
+            o["compression"] = compression->isChecked();
+            for (auto it = lists.begin(); it != lists.end(); ++it)
+                o[it.key()] = it.value()->save();
+            return o;
+        };
+    }
+
+    // ── Data ──
+    void buildData(const QJsonArray &ttyCatalog)
+    {
+        auto *f = addPage("SSH/Data", "data", "Data sent to the server");
+        auto *termType = new QComboBox();
+        termType->setEditable(true);
+        termType->addItems({"xterm-256color", "xterm", "vt100", "vt220", "linux", "screen-256color", "tmux-256color"});
+        f->addRow("Terminal type ($TERM):", termType);
+
+        auto *remoteCmd = new QLineEdit();
+        remoteCmd->setPlaceholderText("(start a login shell)");
+        remoteCmd->setToolTip("Run this command instead of a shell, like PuTTY's Remote command.");
+        f->addRow("Remote command:", remoteCmd);
+
+        auto env = std::make_shared<PairTable>("Variable", "Value");
+        f->addRow(new QLabel("Environment variables:"));
+        f->addRow(env->widget);
+        f->addRow(noteLabel("The server only accepts variables listed in its AcceptEnv setting."));
+
+        auto *window = makeSpin(32, 16384, " KiB");
+        window->setToolTip("Initial channel window. Larger values speed up bulk transfers on high-latency links.");
+        f->addRow("Channel window size:", window);
+        auto *packet = makeSpin(4, 64, " KiB");
+        f->addRow("Max packet size:", packet);
+
+        QStringList ttyNames, ttyTips;
+        for (const auto &v : ttyCatalog) {
+            ttyNames << v.toObject()["name"].toString();
+            ttyTips << v.toObject()["description"].toString();
+        }
+        auto *tf = addPage("SSH/TTY modes", "data", "Terminal modes",
+                           "Sent with the pseudo-terminal request. Leave empty to use the server's defaults. "
+                           "Control characters are given as numbers (e.g. VERASE 127 for ^?, 8 for ^H); "
+                           "flags as 0 or 1.");
+        auto tty = std::make_shared<PairTable>("Mode", "Value", ttyNames, ttyTips);
+        tf->addRow(tty->widget);
+
+        m_loaders["data"] = [=](const QJsonObject &o) {
+            termType->setCurrentText(o["terminal_type"].toString("xterm-256color"));
+            remoteCmd->setText(o["remote_command"].toString());
+            env->clear();
+            for (const auto &v : o["env"].toArray())
+                env->addRow(v.toObject()["name"].toString(), v.toObject()["value"].toString());
+            tty->clear();
+            for (const auto &v : o["tty_modes"].toArray())
+                tty->addRow(v.toObject()["name"].toString(),
+                            QString::number(v.toObject()["value"].toInteger()));
+            window->setValue((int)(o["window_size"].toDouble(2097152) / 1024));
+            packet->setValue((int)(o["max_packet_size"].toDouble(32768) / 1024));
+        };
+        m_savers["data"] = [=]() {
+            QJsonObject o;
+            QString tt = termType->currentText().trimmed();
+            o["terminal_type"] = tt.isEmpty() ? QString("xterm-256color") : tt;
+            o["remote_command"] = remoteCmd->text();
+            QJsonArray envArr;
+            for (int r = 0; r < env->table->rowCount(); ++r) {
+                QString k = env->keyAt(r);
+                if (k.isEmpty()) continue;
+                QJsonObject e;
+                e["name"] = k;
+                e["value"] = env->valueAt(r);
+                envArr.append(e);
+            }
+            o["env"] = envArr;
+            QJsonArray ttyArr;
+            for (int r = 0; r < tty->table->rowCount(); ++r) {
+                bool ok = false;
+                uint v = tty->valueAt(r).trimmed().toUInt(&ok);
+                if (!ok) continue;
+                QJsonObject e;
+                e["name"] = tty->keyAt(r);
+                e["value"] = (qint64)v;
+                ttyArr.append(e);
+            }
+            o["tty_modes"] = ttyArr;
+            o["window_size"] = (qint64)window->value() * 1024;
+            o["max_packet_size"] = (qint64)packet->value() * 1024;
+            return o;
+        };
+    }
+
+    // ── Forwarding ──
+    void buildForwarding()
+    {
+        auto *f = addPage("SSH/Forwarding", "forwarding", "Agent and X11 forwarding",
+                          "Only forward to servers you trust: their administrators can use your "
+                          "agent's keys or your X display while you are connected.");
+        auto *agent = new QCheckBox("Allow agent forwarding");
+        agent->setToolTip("Lets the remote side use keys held by the local ssh-agent ($SSH_AUTH_SOCK).");
+        f->addRow("", agent);
+
+        auto *x11 = new QCheckBox("Enable X11 forwarding");
+        f->addRow("", x11);
+        auto *display = new QLineEdit();
+        display->setPlaceholderText(qEnvironmentVariable("DISPLAY").isEmpty()
+                                        ? QString(":0")
+                                        : QString("$DISPLAY (%1)").arg(qEnvironmentVariable("DISPLAY")));
+        f->addRow("X display location:", display);
+        auto *proto = new QComboBox();
+        proto->addItem("MIT-MAGIC-COOKIE-1");
+        f->addRow("Remote X11 authentication:", proto);
+        auto syncX11 = [=](bool on) { display->setEnabled(on); proto->setEnabled(on); };
+        QObject::connect(x11, &QCheckBox::toggled, m_owner, syncX11);
+
+        m_loaders["forwarding"] = [=](const QJsonObject &o) {
+            agent->setChecked(o["agent_forwarding"].toBool(false));
+            x11->setChecked(o["x11_forwarding"].toBool(false));
+            display->setText(o["x11_display"].toString());
+            syncX11(x11->isChecked());
+        };
+        m_savers["forwarding"] = [=]() {
+            QJsonObject o;
+            o["agent_forwarding"] = agent->isChecked();
+            o["x11_forwarding"] = x11->isChecked();
+            o["x11_display"] = display->text().trimmed();
+            o["x11_auth_protocol"] = proto->currentText();
+            return o;
+        };
+    }
+};
+
+// Fill a category tree + page stack from option pages. Paths like
+// "SSH/Ciphers" nest under the top-level item named "SSH".
+static void addPagesToTree(QTreeWidget *tree, QStackedWidget *stack, const QList<OptionPage> &pages)
+{
+    for (const OptionPage &p : pages) {
+        QStringList parts = p.path.split('/');
+        int index = stack->addWidget(p.widget);
+        QTreeWidgetItem *parent = nullptr;
+        for (int i = 0; i < parts.size(); ++i) {
+            QTreeWidgetItem *found = nullptr;
+            int n = parent ? parent->childCount() : tree->topLevelItemCount();
+            for (int c = 0; c < n; ++c) {
+                QTreeWidgetItem *it = parent ? parent->child(c) : tree->topLevelItem(c);
+                if (it->text(0) == parts[i]) { found = it; break; }
+            }
+            if (!found) {
+                found = parent ? new QTreeWidgetItem(parent) : new QTreeWidgetItem(tree);
+                found->setText(0, parts[i]);
+                found->setData(0, Qt::UserRole, index);
+            }
+            if (i == parts.size() - 1) found->setData(0, Qt::UserRole, index);
+            parent = found;
+        }
+    }
+    tree->expandAll();
+}
+
+// Category tree on the left, pages on the right.
+static QTreeWidget *makeCategoryTree(QStackedWidget *stack)
+{
+    auto *tree = new QTreeWidget();
+    tree->setHeaderHidden(true);
+    tree->setMinimumWidth(190);
+    tree->setMaximumWidth(230);
+    QObject::connect(tree, &QTreeWidget::currentItemChanged, stack,
+                     [stack](QTreeWidgetItem *cur, QTreeWidgetItem *) {
+                         if (cur) stack->setCurrentIndex(cur->data(0, Qt::UserRole).toInt());
+                     });
+    return tree;
+}
+
+static QJsonObject parseJsonObject(const QString &s)
+{
+    return QJsonDocument::fromJson(s.toUtf8()).object();
+}
+
 void MainWindow::showConnectionDialog(int editIndex)
 {
     bool isEdit = (editIndex >= 0);
     auto *dlg = new QDialog(this);
     dlg->setWindowTitle(isEdit ? "Edit Connection" : "Add Connection");
-    dlg->resize(560, 560);
+    dlg->resize(880, 640);
     dlg->setModal(true);
 
-    auto *form = new QGridLayout(dlg);
+    // Category tree: "General" holds host, auth and port forwards; the
+    // remaining pages override the global session defaults for this host.
+    auto *dlgLayout = new QVBoxLayout(dlg);
+    auto *dlgBody = new QHBoxLayout();
+    dlgLayout->addLayout(dlgBody, 1);
+    auto *pageStack = new QStackedWidget();
+    auto *categoryTree = makeCategoryTree(pageStack);
+    dlgBody->addWidget(categoryTree);
+    dlgBody->addWidget(pageStack, 1);
+
+    auto *generalPage = new QWidget();
+    auto *form = new QGridLayout(generalPage);
     int row = 0;
 
     form->addWidget(new QLabel("Connection Name:"), row, 0);
@@ -2343,8 +3083,17 @@ void MainWindow::showConnectionDialog(int editIndex)
         updateFwdButtons();
     });
 
+    QJsonObject globalSession = parseJsonObject(m_controller->get_preferences_json())["session"].toObject();
+    SessionOptionsEditor optionsEditor(dlg, parseJsonObject(m_controller->get_option_catalog_json()), true);
+    QList<OptionPage> optionPages;
+    optionPages.append({"General", "", generalPage});
+    optionPages.append(optionsEditor.pages());
+    addPagesToTree(categoryTree, pageStack, optionPages);
+    categoryTree->setCurrentItem(categoryTree->topLevelItem(0));
+    optionsEditor.load(globalSession);
+
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
-    form->addWidget(buttons, row, 0, 1, 2);
+    dlgLayout->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
 
@@ -2375,6 +3124,8 @@ void MainWindow::showConnectionDialog(int editIndex)
                 auto *item = new QTreeWidgetItem(fwdTree);
                 setForwardRow(item, t.toObject());
             }
+
+            optionsEditor.load(globalSession, obj["overrides"].toObject());
         }
     }
 
@@ -2394,8 +3145,12 @@ void MainWindow::showConnectionDialog(int editIndex)
             tunnels.append(forwardFromRow(fwdTree->topLevelItem(r)));
         QString tunnelsJson = QString::fromUtf8(QJsonDocument(tunnels).toJson(QJsonDocument::Compact));
 
+        QString overridesJson = QString::fromUtf8(
+            QJsonDocument(optionsEditor.overridesJson()).toJson(QJsonDocument::Compact));
+
         QString result = m_controller->save_connection(
-            name, host, port, user, useCloudflare, authMethod, keyIndex, tunnelsJson, editIndex);
+            name, host, port, user, useCloudflare, authMethod, keyIndex, tunnelsJson,
+            overridesJson, editIndex);
         if (!result.isEmpty()) {
             QMessageBox::critical(this, "Error", result);
         } else {
@@ -2685,164 +3440,76 @@ void MainWindow::onKeyManager()
 void MainWindow::onPreferences()
 {
     // ─── Preferences Dialog ────────────────────────────────
-    // Three categories in a sidebar, each a QFormLayout page in a
-    // QStackedWidget. On Save, we build a single JSON payload and push
-    // it through AppController::save_preferences_json, which updates
-    // Settings and persists to disk. New terminal tabs will pick up the
-    // new values on next open.
+    // PuTTY-style category tree. "Appearance" covers the application
+    // itself; every other page edits the global session defaults that
+    // connections inherit unless they override a section. On OK the whole
+    // settings object goes to AppController::save_preferences_json.
 
     QDialog dlg(this);
     dlg.setWindowTitle("Preferences");
-    dlg.resize(720, 520);
+    dlg.resize(880, 620);
+
+    QJsonObject prefs = parseJsonObject(m_controller->get_preferences_json());
+    QJsonObject catalog = parseJsonObject(m_controller->get_option_catalog_json());
 
     auto *mainLayout = new QVBoxLayout(&dlg);
-
     auto *body = new QHBoxLayout();
     mainLayout->addLayout(body, 1);
 
-    auto *sidebar = new QListWidget();
-    sidebar->setMinimumWidth(184);
-    sidebar->setMaximumWidth(200);
-    sidebar->addItem("Terminal");
-    sidebar->addItem("Connection");
-    sidebar->addItem("Interface");
-    body->addWidget(sidebar);
-
     auto *stack = new QStackedWidget();
+    auto *tree = makeCategoryTree(stack);
+    body->addWidget(tree);
     body->addWidget(stack, 1);
 
-    // ── Terminal page ──
-    auto *terminalPage = new QWidget();
-    auto *tForm = new QFormLayout(terminalPage);
-
-    auto *fontCombo = new QFontComboBox();
-    fontCombo->setFontFilters(QFontComboBox::MonospacedFonts);
-    QString curFont = m_controller->get_setting(QString("font_family"));
-    if (!curFont.isEmpty()) fontCombo->setCurrentFont(QFont(curFont));
-    tForm->addRow("Font:", fontCombo);
-
-    auto *fontSize = new QSpinBox();
-    fontSize->setRange(6, 72);
-    fontSize->setValue(m_controller->get_setting(QString("font_size")).toInt());
-    if (fontSize->value() < 6) fontSize->setValue(13);
-    tForm->addRow("Font size:", fontSize);
-
-    auto *scrollback = new QSpinBox();
-    scrollback->setRange(0, 1000000);
-    scrollback->setSingleStep(1000);
-    scrollback->setValue(m_controller->get_setting(QString("scrollback_lines")).toInt());
-    if (scrollback->value() <= 0) scrollback->setValue(10000);
-    tForm->addRow("Scrollback lines:", scrollback);
-
-    auto *termType = new QComboBox();
-    termType->addItems({"xterm-256color", "xterm", "vt100", "vt220", "linux", "screen-256color"});
-    QString curTermType = m_controller->get_setting(QString("default_terminal_type"));
-    int tIdx = termType->findText(curTermType);
-    if (tIdx >= 0) termType->setCurrentIndex(tIdx);
-    else if (!curTermType.isEmpty()) { termType->addItem(curTermType); termType->setCurrentText(curTermType); }
-    termType->setEditable(true);
-    tForm->addRow("Terminal type ($TERM):", termType);
-
-    auto *colorScheme = new QComboBox();
-    QStringList schemes = QTermWidget::availableColorSchemes();
-    schemes.sort();
-    colorScheme->addItems(schemes);
-    QString curScheme = m_controller->get_setting(QString("terminal_color_scheme"));
-    int sIdx = colorScheme->findText(curScheme);
-    if (sIdx >= 0) colorScheme->setCurrentIndex(sIdx);
-    else {
-        int fallbackIdx = colorScheme->findText("BreezeModified");
-        if (fallbackIdx < 0) fallbackIdx = colorScheme->findText("Linux");
-        if (fallbackIdx >= 0) colorScheme->setCurrentIndex(fallbackIdx);
-    }
-    tForm->addRow("Color scheme:", colorScheme);
-
-    auto *cursorShape = new QComboBox();
-    cursorShape->addItem("Block", 0);
-    cursorShape->addItem("Underline", 1);
-    cursorShape->addItem("I-Beam", 2);
-    int curCursor = m_controller->get_setting(QString("cursor_shape")).toInt();
-    cursorShape->setCurrentIndex(cursorShape->findData(curCursor));
-    if (cursorShape->currentIndex() < 0) cursorShape->setCurrentIndex(0);
-    tForm->addRow("Cursor shape:", cursorShape);
-
-    auto *cursorBlink = new QCheckBox("Blinking cursor");
-    cursorBlink->setChecked(m_controller->get_setting(QString("cursor_blink")) == "true");
-    tForm->addRow("", cursorBlink);
-
-    stack->addWidget(terminalPage);
-
-    // ── Connection page ──
-    auto *connPage = new QWidget();
-    auto *cForm = new QFormLayout(connPage);
-
-    auto *keepalive = new QSpinBox();
-    keepalive->setRange(0, 3600);
-    keepalive->setSuffix(" s");
-    keepalive->setSpecialValueText("Disabled");
-    keepalive->setValue(m_controller->get_setting(QString("keepalive_interval_secs")).toInt());
-    cForm->addRow("Keepalive interval:", keepalive);
-
-    auto *keepaliveMax = new QSpinBox();
-    keepaliveMax->setRange(1, 100);
-    keepaliveMax->setValue(qMax(1, m_controller->get_setting(QString("keepalive_max")).toInt()));
-    cForm->addRow("Max missed keepalives:", keepaliveMax);
-
-    auto *connTimeout = new QSpinBox();
-    connTimeout->setRange(0, 86400);
-    connTimeout->setSuffix(" s");
-    connTimeout->setSpecialValueText("Disabled");
-    connTimeout->setValue(m_controller->get_setting(QString("connection_timeout_secs")).toInt());
-    cForm->addRow("Inactivity timeout:", connTimeout);
-
-    auto *connNote = new QLabel(
-        "Settings take effect on new sessions. Existing sessions keep their\n"
-        "current keepalive and timeout values.");
-    connNote->setWordWrap(true);
-    connNote->setEnabled(false);
-    cForm->addRow("", connNote);
-
-    stack->addWidget(connPage);
-
-    // ── Interface page ──
-    auto *ifacePage = new QWidget();
-    auto *iForm = new QFormLayout(ifacePage);
+    // ── Appearance → Application ──
+    auto *appPage = new QWidget();
+    auto *appOuter = new QVBoxLayout(appPage);
+    auto *appHeading = new QLabel("Application appearance");
+    QFont hf = appHeading->font();
+    hf.setBold(true);
+    hf.setPointSizeF(hf.pointSizeF() * 1.15);
+    appHeading->setFont(hf);
+    appOuter->addWidget(appHeading);
+    appOuter->addWidget(noteLabel("Colours, buttons and dialogs follow the system theme. "
+                                  "Fonts apply immediately."));
+    auto *iForm = new QFormLayout();
+    appOuter->addLayout(iForm);
+    appOuter->addStretch();
 
     auto *appFont = new QFontComboBox();
-    QString curAppFont = m_controller->get_setting(QString("app_font_family"));
-    if (!curAppFont.isEmpty()) appFont->setCurrentFont(QFont(curAppFont));
+    appFont->setCurrentFont(QFont(prefs["app_font_family"].toString("Sans")));
     iForm->addRow("UI font:", appFont);
-
-    auto *appFontSize = new QSpinBox();
-    appFontSize->setRange(6, 48);
-    appFontSize->setValue(qMax(6, m_controller->get_setting(QString("app_font_size")).toInt()));
+    auto *appFontSize = makeSpin(6, 48, " pt");
+    appFontSize->setValue(qMax(6, prefs["app_font_size"].toInt(14)));
     iForm->addRow("UI font size:", appFontSize);
-
-    auto *connNameSize = new QSpinBox();
-    connNameSize->setRange(6, 48);
-    connNameSize->setValue(qMax(6, m_controller->get_setting(QString("connection_name_font_size")).toInt()));
+    auto *buttonFontSize = makeSpin(6, 48, " pt");
+    buttonFontSize->setValue(qMax(6, prefs["button_font_size"].toInt(13)));
+    iForm->addRow("Sidebar button font size:", buttonFontSize);
+    auto *connNameSize = makeSpin(6, 48, " px");
+    connNameSize->setValue(qMax(6, prefs["connection_name_font_size"].toInt(16)));
     iForm->addRow("Connection name size:", connNameSize);
-
-    auto *connSubSize = new QSpinBox();
-    connSubSize->setRange(6, 48);
-    connSubSize->setValue(qMax(6, m_controller->get_setting(QString("connection_subtitle_font_size")).toInt()));
+    auto *connSubSize = makeSpin(6, 48, " px");
+    connSubSize->setValue(qMax(6, prefs["connection_subtitle_font_size"].toInt(10)));
     iForm->addRow("Connection subtitle size:", connSubSize);
 
-    auto *ifaceNote = new QLabel(
-        "Button, list, and dialog colors follow the system theme.\n"
-        "Font settings affect new tabs and reopened dialogs.");
-    ifaceNote->setWordWrap(true);
-    ifaceNote->setEnabled(false);
-    iForm->addRow("", ifaceNote);
+    auto *appScroll = new QScrollArea();
+    appScroll->setWidgetResizable(true);
+    appScroll->setFrameShape(QFrame::NoFrame);
+    appScroll->setWidget(appPage);
 
-    stack->addWidget(ifacePage);
+    SessionOptionsEditor editor(&dlg, catalog, false);
+    QList<OptionPage> pages;
+    pages.append({"Appearance", "", appScroll});
+    pages.append(editor.pages());
+    addPagesToTree(tree, stack, pages);
+    editor.load(prefs["session"].toObject());
+    tree->setCurrentItem(tree->topLevelItem(0));
 
-    connect(sidebar, &QListWidget::currentRowChanged, stack, &QStackedWidget::setCurrentIndex);
-    sidebar->setCurrentRow(0);
+    mainLayout->addWidget(noteLabel("Session settings apply to new tabs and connections. "
+                                    "Connections can override any section in their own settings."));
 
     // ── OK / Cancel ──
-    auto *buttons = new QDialogButtonBox(
-        QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     auto *resetButton = buttons->addButton("Restore Defaults", QDialogButtonBox::ResetRole);
     mainLayout->addWidget(buttons);
 
@@ -2851,7 +3518,8 @@ void MainWindow::onPreferences()
         if (button != resetButton) return;
         auto answer = QMessageBox::question(
             &dlg, "Restore Defaults",
-            "Reset all preferences to their defaults? The UI font changes immediately; session settings apply to new sessions.",
+            "Reset all preferences to their defaults? The UI font changes immediately; "
+            "session settings apply to new sessions. Per-connection overrides are kept.",
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
         if (answer != QMessageBox::Yes) return;
 
@@ -2866,25 +3534,14 @@ void MainWindow::onPreferences()
     });
     connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
         QJsonObject o;
-        o["font_family"] = fontCombo->currentFont().family();
-        o["font_size"] = fontSize->value();
-        o["scrollback_lines"] = scrollback->value();
-        o["default_terminal_type"] = termType->currentText();
-        o["terminal_color_scheme"] = colorScheme->currentText();
-        o["cursor_shape"] = cursorShape->currentData().toInt();
-        o["cursor_blink"] = cursorBlink->isChecked();
-
-        o["keepalive_interval_secs"] = keepalive->value();
-        o["keepalive_max"] = keepaliveMax->value();
-        o["connection_timeout_secs"] = connTimeout->value();
-
         o["app_font_family"] = appFont->currentFont().family();
         o["app_font_size"] = appFontSize->value();
+        o["button_font_size"] = buttonFontSize->value();
         o["connection_name_font_size"] = connNameSize->value();
         o["connection_subtitle_font_size"] = connSubSize->value();
+        o["session"] = editor.sessionJson();
 
-        QString json = QString::fromUtf8(
-            QJsonDocument(o).toJson(QJsonDocument::Compact));
+        QString json = QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact));
         QString err = m_controller->save_preferences_json(json);
         if (!err.isEmpty()) {
             QMessageBox::warning(&dlg, "Preferences", err);
@@ -2974,9 +3631,12 @@ void MainWindow::addTerminalTab(const QString &sessionId, const QString &title)
 {
     auto *term = new QTermWidget(0, this);
 
-    // Pull user-configured appearance from settings. These are applied per
-    // new tab — existing tabs keep their current styling until reopened.
-    QString colorScheme = m_controller->get_setting(QString("terminal_color_scheme"));
+    // Effective options for this session: global defaults merged with the
+    // connection's overrides, resolved when the session started.
+    QJsonObject opts = parseJsonObject(m_controller->get_session_options_json(sessionId));
+    QJsonObject t = opts["terminal"].toObject();
+
+    QString colorScheme = t["color_scheme"].toString("BreezeModified");
     QStringList availableSchemes = QTermWidget::availableColorSchemes();
     if (colorScheme == "Breeze") colorScheme = "BreezeModified";
     if (!availableSchemes.contains(colorScheme)) {
@@ -2989,31 +3649,34 @@ void MainWindow::addTerminalTab(const QString &sessionId, const QString &title)
         }
     }
     term->setColorScheme(colorScheme);
-    term->setScrollBarPosition(QTermWidgetInterface::ScrollBarRight);
 
-    QString scrollbackStr = m_controller->get_setting(QString("scrollback_lines"));
-    int scrollback = scrollbackStr.isEmpty() ? 10000 : scrollbackStr.toInt();
-    term->setHistorySize(scrollback);
+    int scrollbarPos = t["scrollbar_position"].toInt(2);
+    term->setScrollBarPosition(scrollbarPos == 0 ? QTermWidgetInterface::NoScrollBar
+                               : scrollbarPos == 1 ? QTermWidgetInterface::ScrollBarLeft
+                                                   : QTermWidgetInterface::ScrollBarRight);
+    term->setHistorySize((int)t["scrollback_lines"].toDouble(10000));
 
-    // Cursor options. QTermWidget's KeyboardCursorShape:
-    //   0=Block, 1=Underline, 2=IBeam
-    // (QTermWidget does not expose a public bell-mode API, so the bell
-    // setting is persisted but not yet applied.)
-    QString cursorShapeStr = m_controller->get_setting(QString("cursor_shape"));
-    int cursorShape = cursorShapeStr.isEmpty() ? 0 : cursorShapeStr.toInt();
-    term->setKeyboardCursorShape((QTermWidget::KeyboardCursorShape)cursorShape);
+    // QTermWidget's KeyboardCursorShape: 0=Block, 1=Underline, 2=IBeam
+    term->setKeyboardCursorShape((QTermWidget::KeyboardCursorShape)t["cursor_shape"].toInt(0));
+    term->setBlinkingCursor(t["cursor_blink"].toBool(true));
 
-    QString blinkStr = m_controller->get_setting(QString("cursor_blink"));
-    bool blink = (blinkStr == "true");
-    term->setBlinkingCursor(blink);
-
-    QString fontFamily = m_controller->get_setting(QString("font_family"));
-    if (fontFamily.isEmpty()) fontFamily = "Monospace";
-    QString fontSizeStr = m_controller->get_setting(QString("font_size"));
-    int fontSize = fontSizeStr.isEmpty() ? 13 : fontSizeStr.toInt();
-    QFont font(fontFamily, fontSize);
+    QFont font(t["font_family"].toString("Monospace"), qMax(6, t["font_size"].toInt(13)));
     font.setStyleHint(QFont::Monospace);
     term->setTerminalFont(font);
+
+    term->setTerminalOpacity(qBound(10, t["opacity"].toInt(100), 100) / 100.0);
+    term->setMargin(t["margin"].toInt(1));
+    term->setBoldIntense(t["bold_intense"].toBool(true));
+    term->setDrawLineChars(t["draw_line_chars"].toBool(true));
+    term->setConfirmMultilinePaste(t["confirm_multiline_paste"].toBool(false));
+    term->setTrimPastedTrailingNewlines(t["trim_pasted_newlines"].toBool(false));
+    term->setOsc8HyperlinksEnabled(t["osc8_links"].toBool(true));
+    term->setLinkTooltipsEnabled(t["link_tooltips"].toBool(true));
+    QString wordChars = t["word_characters"].toString();
+    if (!wordChars.isEmpty()) term->setWordCharacters(wordChars);
+    QString keyBindings = t["key_bindings"].toString();
+    if (!keyBindings.isEmpty() && QTermWidget::availableKeyBindings().contains(keyBindings))
+        term->setKeyBindings(keyBindings);
 
     term->startTerminalTeletype();
     // Reapply the scheme after the terminal display and emulator are active.
@@ -3046,6 +3709,31 @@ void MainWindow::addTerminalTab(const QString &sessionId, const QString &title)
             QString str = QString::fromUtf8(data, len);
             m_controller->send_ssh_data(sessionId, str);
         });
+
+    // Bell: 0=System beep, 1=Highlight tab + notify, 2=Visual flash, 3=None
+    int bellMode = t["bell_mode"].toInt(3);
+    if (bellMode != 3) {
+        connect(term, &QTermWidget::bell, this, [this, term, bellMode](const QString &) {
+            if (bellMode == 0) {
+                QApplication::beep();
+            } else if (bellMode == 2) {
+                auto *flash = new QWidget(term);
+                flash->setAttribute(Qt::WA_TransparentForMouseEvents);
+                QColor c = term->palette().color(QPalette::Highlight);
+                c.setAlpha(90);
+                flash->setStyleSheet(QString("background-color: rgba(%1,%2,%3,%4);")
+                                         .arg(c.red()).arg(c.green()).arg(c.blue()).arg(c.alpha()));
+                flash->setGeometry(term->rect());
+                flash->show();
+                QTimer::singleShot(120, flash, &QObject::deleteLater);
+            } else if (bellMode == 1) {
+                int idx = m_tabWidget->indexOf(term);
+                if (idx >= 0 && idx != m_tabWidget->currentIndex())
+                    m_tabWidget->tabBar()->setTabTextColor(idx, palette().color(QPalette::Highlight));
+                QApplication::alert(this);
+            }
+        });
+    }
 
     // Clipboard: right-click context menu plus Ctrl+Shift+C / Ctrl+Shift+V
     // (and Shift+Insert) shortcuts. Plain Ctrl+C / Ctrl+V must keep going to
@@ -3088,7 +3776,7 @@ void MainWindow::addTerminalTab(const QString &sessionId, const QString &title)
     // Track terminal size changes via event filter and forward to SSH server
     term->installEventFilter(this);
 
-    int tabIndex = m_tabWidget->addTab(term, title);
+    int tabIndex = m_tabWidget->addTab(term, terminalIcon(), title);
     m_tabWidget->setCurrentIndex(tabIndex);
 
     m_tabSessions[tabIndex] = sessionId;
@@ -3107,7 +3795,7 @@ void MainWindow::addSftpTab(const QString &sessionId, const QString &title)
 {
     auto *sftp = new SftpTab(m_controller, sessionId, this);
 
-    int tabIndex = m_tabWidget->addTab(sftp, title);
+    int tabIndex = m_tabWidget->addTab(sftp, sftpIcon(), title);
     m_tabWidget->setCurrentIndex(tabIndex);
 
     m_tabSessions[tabIndex] = sessionId;

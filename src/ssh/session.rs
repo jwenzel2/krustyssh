@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
@@ -12,7 +13,9 @@ use zeroize::Zeroizing;
 use crate::app::{SshCommand, SshEvent};
 use crate::error::AppError;
 use crate::models::connection::{AuthMethod, ConnectionProfile};
-use crate::ssh::algorithms::preferred_algorithms;
+use crate::models::options::SessionOptions;
+use crate::ssh::algorithms::build_preferred;
+use crate::ssh::forwarding;
 use crate::ssh::handler::ClientHandler;
 use crate::ssh::tunnel;
 use crate::storage::paths;
@@ -55,47 +58,45 @@ impl AsyncWrite for ProcessStream {
     }
 }
 
+/// Build the russh client configuration from the effective session options.
+pub fn build_client_config(options: &SessionOptions) -> client::Config {
+    let conn = &options.connection;
+    let secs = |n: u32| (n > 0).then(|| Duration::from_secs(n as u64));
+    let rekey_bytes = (conn.rekey_data_mb.clamp(1, 1024) as usize) << 20;
+    let rekey_time = Duration::from_secs(conn.rekey_time_mins.max(1) as u64 * 60);
+    client::Config {
+        preferred: build_preferred(&options.algorithms),
+        keepalive_interval: secs(conn.keepalive_interval_secs),
+        keepalive_max: conn.keepalive_max as usize,
+        inactivity_timeout: secs(conn.inactivity_timeout_secs),
+        limits: russh::Limits::new(rekey_bytes, rekey_bytes, rekey_time),
+        window_size: options.data.window_size.clamp(32 * 1024, 16 * 1024 * 1024),
+        maximum_packet_size: options.data.max_packet_size.clamp(4096, 65536),
+        ..Default::default()
+    }
+}
+
 /// Establish an authenticated SSH session. Returns the session handle.
 /// This is shared between terminal sessions and SFTP sessions.
 pub async fn establish_session(
     profile: &ConnectionProfile,
+    options: &SessionOptions,
     password: Option<&Zeroizing<String>>,
     key_passphrase: Option<&Zeroizing<String>>,
     event_tx: async_channel::Sender<SshEvent>,
 ) -> Result<SessionConnection, AppError> {
-    // Load settings so the user's keepalive / timeout preferences flow
-    // through to every new SSH session (including SFTP which also calls
-    // this function). This picks up whatever is currently saved on disk.
-    let settings = crate::config::Settings::load();
-    let keepalive_interval = if settings.keepalive_interval_secs > 0 {
-        Some(std::time::Duration::from_secs(
-            settings.keepalive_interval_secs as u64,
-        ))
-    } else {
-        None
-    };
-    let inactivity_timeout = if settings.connection_timeout_secs > 0 {
-        Some(std::time::Duration::from_secs(
-            settings.connection_timeout_secs as u64,
-        ))
-    } else {
-        None
-    };
-
-    let config = Arc::new(client::Config {
-        preferred: preferred_algorithms(),
-        keepalive_interval,
-        keepalive_max: settings.keepalive_max as usize,
-        inactivity_timeout,
-        ..Default::default()
-    });
+    let config = Arc::new(build_client_config(options));
 
     let handler = ClientHandler::new(
         event_tx.clone(),
         profile.hostname.clone(),
         profile.port,
+        options.forwarding.clone(),
     );
 
+    // The timeout covers only opening the TCP connection: the handshake
+    // that follows can wait on the user to confirm an unknown host key.
+    let conn = &options.connection;
     let (mut session, cloudflared) = if profile.use_cloudflare_tunnel {
         let (stream, child) = connect_via_cloudflare_tunnel(profile)?;
         let session = client::connect_stream(config, stream, handler)
@@ -104,7 +105,24 @@ pub async fn establish_session(
         (session, Some(child))
     } else {
         let addr = format!("{}:{}", profile.hostname, profile.port);
-        let session = client::connect(config, &addr, handler)
+        let tcp = tokio::net::TcpStream::connect(&addr);
+        let socket = if conn.connect_timeout_secs > 0 {
+            tokio::time::timeout(Duration::from_secs(conn.connect_timeout_secs as u64), tcp)
+                .await
+                .map_err(|_| {
+                    AppError::Connection(format!(
+                        "Timed out after {} s connecting to {}",
+                        conn.connect_timeout_secs, addr
+                    ))
+                })?
+        } else {
+            tcp.await
+        }
+        .map_err(|e| AppError::Connection(e.to_string()))?;
+        if let Err(e) = socket.set_nodelay(conn.tcp_nodelay) {
+            log::warn!("Could not set TCP_NODELAY: {e}");
+        }
+        let session = client::connect_stream(config, socket, handler)
             .await
             .map_err(|e| AppError::Connection(e.to_string()))?;
         (session, None)
@@ -176,7 +194,7 @@ pub fn spawn_session(
     profile: ConnectionProfile,
     password: Option<Zeroizing<String>>,
     key_passphrase: Option<Zeroizing<String>>,
-    terminal_type: String,
+    options: SessionOptions,
     initial_cols: u32,
     initial_rows: u32,
     event_tx: async_channel::Sender<SshEvent>,
@@ -189,7 +207,7 @@ pub fn spawn_session(
             profile,
             password,
             key_passphrase,
-            terminal_type,
+            options,
             initial_cols,
             initial_rows,
             event_tx.clone(),
@@ -211,7 +229,7 @@ async fn run_session(
     profile: ConnectionProfile,
     password: Option<Zeroizing<String>>,
     key_passphrase: Option<Zeroizing<String>>,
-    terminal_type: String,
+    options: SessionOptions,
     initial_cols: u32,
     initial_rows: u32,
     event_tx: async_channel::Sender<SshEvent>,
@@ -219,6 +237,7 @@ async fn run_session(
 ) -> Result<(), AppError> {
     let session_connection = establish_session(
         &profile,
+        &options,
         password.as_ref(),
         key_passphrase.as_ref(),
         event_tx.clone(),
@@ -235,23 +254,66 @@ async fn run_session(
         .await
         .map_err(|e| AppError::Connection(e.to_string()))?;
 
+    let data = &options.data;
+
+    // Environment first: servers only honour it before the shell starts
+    // (and only for names listed in their AcceptEnv).
+    for var in data.env.iter().filter(|v| !v.name.trim().is_empty()) {
+        if let Err(e) = channel.set_env(false, var.name.trim(), var.value.as_str()).await {
+            log::warn!("Could not send environment variable {}: {e}", var.name);
+        }
+    }
+
+    let fwd = &options.forwarding;
+    if fwd.agent_forwarding {
+        if std::env::var_os("SSH_AUTH_SOCK").is_some() {
+            if let Err(e) = channel.agent_forward(false).await {
+                log::warn!("Agent forwarding request failed: {e}");
+            }
+        } else {
+            log::warn!("Agent forwarding enabled but SSH_AUTH_SOCK is not set");
+        }
+    }
+    if fwd.x11_forwarding {
+        match forwarding::X11Display::resolve(&fwd.x11_display) {
+            Some(display) => {
+                let (proto, cookie) = forwarding::x11_cookie(&display, &fwd.x11_auth_protocol).await;
+                if let Err(e) = channel
+                    .request_x11(false, false, proto, cookie, display.screen)
+                    .await
+                {
+                    log::warn!("X11 forwarding request failed: {e}");
+                }
+            }
+            None => log::warn!("X11 forwarding enabled but no X display is configured"),
+        }
+    }
+
+    let tty_modes = forwarding::tty_modes(&data.tty_modes);
     channel
         .request_pty(
             false,
-            &terminal_type,
+            &data.terminal_type,
             initial_cols.max(20),
             initial_rows.max(5),
             0,
             0,
-            &[],
+            &tty_modes,
         )
         .await
         .map_err(|e| AppError::Connection(e.to_string()))?;
 
-    channel
-        .request_shell(false)
-        .await
-        .map_err(|e| AppError::Connection(e.to_string()))?;
+    if data.remote_command.trim().is_empty() {
+        channel
+            .request_shell(false)
+            .await
+            .map_err(|e| AppError::Connection(e.to_string()))?;
+    } else {
+        channel
+            .exec(false, data.remote_command.trim())
+            .await
+            .map_err(|e| AppError::Connection(e.to_string()))?;
+    }
 
     // Start enabled tunnels
     let session_handle = Arc::new(Mutex::new(session));

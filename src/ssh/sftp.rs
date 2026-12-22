@@ -28,6 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::app::SshEvent;
 use crate::error::AppError;
 use crate::models::connection::ConnectionProfile;
+use crate::models::options::SessionOptions;
 use crate::ssh::session::establish_session;
 
 /// Size of each read/write chunk while streaming a file.
@@ -234,6 +235,7 @@ pub struct SftpHandle {
 /// Spawn an SFTP session task.
 pub fn spawn_sftp_session(
     profile: ConnectionProfile,
+    options: SessionOptions,
     password: Option<Zeroizing<String>>,
     key_passphrase: Option<Zeroizing<String>>,
     ssh_event_tx: async_channel::Sender<SshEvent>,
@@ -248,6 +250,7 @@ pub fn spawn_sftp_session(
     rt.spawn(async move {
         if let Err(e) = run_sftp_session(
             profile,
+            options,
             password,
             key_passphrase,
             ssh_event_tx,
@@ -283,6 +286,7 @@ async fn open_sftp_channel(
 
 async fn run_sftp_session(
     profile: ConnectionProfile,
+    options: SessionOptions,
     password: Option<Zeroizing<String>>,
     key_passphrase: Option<Zeroizing<String>>,
     ssh_event_tx: async_channel::Sender<SshEvent>,
@@ -300,8 +304,12 @@ async fn run_sftp_session(
         })
         .await;
 
+    // Forwarding only makes sense for interactive shells.
+    let mut options = options;
+    options.forwarding = Default::default();
     let session_connection = establish_session(
         &profile,
+        &options,
         password.as_ref(),
         key_passphrase.as_ref(),
         ssh_event_tx,

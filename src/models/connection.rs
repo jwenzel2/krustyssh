@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::models::options::SessionOverrides;
 use crate::models::tunnel::TunnelConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -76,6 +77,9 @@ pub struct ConnectionProfile {
     #[serde(default)]
     pub use_cloudflare_tunnel: bool,
     pub tunnels: Vec<TunnelConfig>,
+    /// Per-connection overrides of the global session options.
+    #[serde(default, skip_serializing_if = "SessionOverrides::is_empty")]
+    pub overrides: SessionOverrides,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -93,6 +97,7 @@ impl ConnectionProfile {
             key_pair_id: None,
             use_cloudflare_tunnel: false,
             tunnels: Vec::new(),
+            overrides: SessionOverrides::default(),
             created_at: now,
             updated_at: now,
         }
@@ -104,4 +109,22 @@ fn chrono_timestamp() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_profile_loads_without_overrides() {
+        let json = r#"{
+            "id": "6f1c1c1e-8f7a-4a52-9a50-4d1f2b7c9e11", "name": "box",
+            "hostname": "example.org", "port": 22, "username": "me",
+            "auth_method": "Password", "key_pair_id": null, "tunnels": [],
+            "created_at": 0, "updated_at": 0
+        }"#;
+        let p: ConnectionProfile = serde_json::from_str(json).unwrap();
+        assert!(p.overrides.is_empty());
+        assert!(!serde_json::to_string(&p).unwrap().contains("overrides"));
+    }
 }

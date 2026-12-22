@@ -5,6 +5,7 @@ use crate::app::SharedState;
 use crate::keys::generate::{generate_keypair, import_keypair};
 use crate::keys::storage::KeyStore;
 use crate::models::connection::{AuthMethod, ConnectionProfile, KeyAlgorithm};
+use crate::models::options::SessionOverrides;
 use crate::models::tunnel::TunnelConfig;
 
 /// Build key names list for the connection dialog.
@@ -55,6 +56,7 @@ pub fn save_connection_profile(
     key_ids: &[Uuid],
     key_index: i32,
     tunnels: Vec<TunnelConfig>,
+    overrides: SessionOverrides,
     existing_id: Option<Uuid>,
     existing_created_at: Option<i64>,
 ) -> Result<(), String> {
@@ -91,6 +93,7 @@ pub fn save_connection_profile(
         key_pair_id,
         use_cloudflare_tunnel,
         tunnels,
+        overrides,
         created_at: existing_created_at.unwrap_or(now),
         updated_at: now,
     };
