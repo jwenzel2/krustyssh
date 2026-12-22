@@ -467,7 +467,7 @@ QIcon actionIcon(const QStringList &iconNames, ActionGlyph glyph)
     return drawnActionIcon(glyph);
 }
 
-QIcon sftpIcon() { return actionIcon({"folder-remote", "folder-network", "folder"}, ActionGlyph::Folder); }
+QIcon sftpIcon() { return actionIcon({"folder"}, ActionGlyph::Folder); }
 QIcon terminalIcon() { return actionIcon({"utilities-terminal", "terminal"}, ActionGlyph::Terminal); }
 
 struct TypeInfo {
@@ -2019,7 +2019,7 @@ void MainWindow::refreshConnectionList()
             return b;
         };
         auto *sshBtn = makeAction("SSH", {"utilities-terminal", "terminal"}, ActionGlyph::Terminal);
-        auto *sftpBtn = makeAction("SFTP", {"folder-remote", "folder-network", "folder"}, ActionGlyph::Folder);
+        auto *sftpBtn = makeAction("SFTP", {"folder"}, ActionGlyph::Folder);
         auto *editBtn = makeAction("Edit", {"document-edit", "edit-entry"}, ActionGlyph::Edit);
         auto *delBtn = makeAction("Delete", {"edit-delete", "user-trash"}, ActionGlyph::Trash);
 

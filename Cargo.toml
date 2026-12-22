@@ -1,6 +1,6 @@
 [package]
 name = "krustyssh"
-version = "4.8.0"
+version = "4.8.1"
 edition = "2021"
 authors = ["Jeremiah Wenzel"]
 description = "A Qt6-based SSH client with tabbed terminals for Linux"
