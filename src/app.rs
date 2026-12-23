@@ -14,6 +14,9 @@ pub enum SshCommand {
     Resize { cols: u32, rows: u32 },
     StartTunnel(TunnelConfig),
     StopTunnel(Uuid),
+    /// A protocol special command such as Telnet "ayt" or serial "break".
+    /// Backends ignore names they do not know.
+    Special(String),
     Disconnect,
 }
 
@@ -35,6 +38,9 @@ pub enum SshEvent {
     TunnelFailed(Uuid, String),
     Disconnected(Option<String>),
     Error(String),
+    /// The backend's own view of local echo and line editing (Telnet
+    /// negotiates these). Used when the line discipline options are Auto.
+    LineDiscipline { echo: bool, edit: bool },
     HostKeyVerify {
         hostname: String,
         key_type: String,

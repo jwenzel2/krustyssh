@@ -4,7 +4,7 @@ use super::types::KeyItem;
 use crate::app::SharedState;
 use crate::keys::generate::{generate_keypair, import_keypair};
 use crate::keys::storage::KeyStore;
-use crate::models::connection::{AuthMethod, ConnectionProfile, KeyAlgorithm};
+use crate::models::connection::{AuthMethod, ConnectionProfile, KeyAlgorithm, Protocol, SerialConfig};
 use crate::models::options::SessionOverrides;
 use crate::models::tunnel::TunnelConfig;
 
@@ -49,8 +49,10 @@ pub fn save_connection_profile(
     state: &SharedState,
     conn_name: &str,
     hostname: &str,
+    protocol: Protocol,
     port: u16,
     username: &str,
+    serial: SerialConfig,
     use_cloudflare_tunnel: bool,
     auth_method_index: i32,
     key_ids: &[Uuid],
@@ -60,8 +62,23 @@ pub fn save_connection_profile(
     existing_id: Option<Uuid>,
     existing_created_at: Option<i64>,
 ) -> Result<(), String> {
-    if conn_name.is_empty() || hostname.is_empty() || username.is_empty() {
-        return Err("Name, hostname, and username are required.".to_string());
+    match protocol {
+        Protocol::Ssh if conn_name.is_empty() || hostname.is_empty() || username.is_empty() => {
+            return Err("Name, hostname, and username are required.".to_string());
+        }
+        Protocol::Telnet if conn_name.is_empty() || hostname.is_empty() => {
+            return Err("Name and hostname are required.".to_string());
+        }
+        Protocol::Serial if conn_name.is_empty() || serial.line.trim().is_empty() => {
+            return Err("Name and serial line are required.".to_string());
+        }
+        Protocol::Serial if serial.speed == 0 => {
+            return Err("Serial speed must be greater than zero.".to_string());
+        }
+        _ => {}
+    }
+    if protocol != Protocol::Serial && port == 0 {
+        return Err("Port must be between 1 and 65535.".to_string());
     }
 
     let auth_method = match auth_method_index {
@@ -86,6 +103,7 @@ pub fn save_connection_profile(
     let profile = ConnectionProfile {
         id: existing_id.unwrap_or_else(Uuid::new_v4),
         name: conn_name.to_string(),
+        protocol,
         hostname: hostname.to_string(),
         port,
         username: username.to_string(),
@@ -93,6 +111,7 @@ pub fn save_connection_profile(
         key_pair_id,
         use_cloudflare_tunnel,
         tunnels,
+        serial,
         overrides,
         created_at: existing_created_at.unwrap_or(now),
         updated_at: now,

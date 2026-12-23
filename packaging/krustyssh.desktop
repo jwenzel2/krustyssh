@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=krustyssh
-GenericName=SSH Client
-Comment=Qt6-based SSH client with tabbed terminals
+GenericName=SSH, Telnet and Serial Client
+Comment=Qt6-based SSH, Telnet and serial client with tabbed terminals
 Exec=krustyssh
 Icon=krustyssh
 Terminal=false
 Categories=Network;RemoteAccess;Qt;
-Keywords=ssh;sftp;terminal;remote;
+Keywords=ssh;sftp;telnet;serial;terminal;remote;
 StartupNotify=true
 StartupWMClass=krustyssh

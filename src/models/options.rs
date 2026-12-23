@@ -21,6 +21,12 @@ pub const SCROLLBAR_HIDDEN: u32 = 0;
 pub const SCROLLBAR_LEFT: u32 = 1;
 pub const SCROLLBAR_RIGHT: u32 = 2;
 
+/// Local echo / local line editing (PuTTY's Terminal > Line discipline).
+/// Auto lets the backend decide: off for SSH and Serial, negotiated for Telnet.
+pub const LDISC_AUTO: u32 = 0;
+pub const LDISC_FORCE_ON: u32 = 1;
+pub const LDISC_FORCE_OFF: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalOptions {
@@ -47,6 +53,13 @@ pub struct TerminalOptions {
     pub key_bindings: String,
     pub link_tooltips: bool,
     pub osc8_links: bool,
+    /// LDISC_AUTO / LDISC_FORCE_ON / LDISC_FORCE_OFF
+    pub local_echo: u32,
+    pub local_line_editing: u32,
+    /// Treat every received LF as CR LF.
+    pub implicit_cr_in_lf: bool,
+    /// Treat every received CR as CR LF.
+    pub implicit_lf_in_cr: bool,
 }
 
 impl Default for TerminalOptions {
@@ -70,6 +83,10 @@ impl Default for TerminalOptions {
             key_bindings: String::new(),
             link_tooltips: true,
             osc8_links: true,
+            local_echo: LDISC_AUTO,
+            local_line_editing: LDISC_AUTO,
+            implicit_cr_in_lf: false,
+            implicit_lf_in_cr: false,
         }
     }
 }
@@ -201,6 +218,43 @@ impl Default for ForwardingOptions {
     }
 }
 
+// ─── Telnet ────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelnetOptions {
+    /// Sent in reply to TERMINAL-TYPE.
+    pub terminal_type: String,
+    /// Sent in reply to TERMINAL-SPEED, "transmit,receive".
+    pub terminal_speed: String,
+    /// Sent through NEW-ENVIRON / OLD-ENVIRON.
+    pub env: Vec<EnvVar>,
+    /// OLD-ENVIRON: use the RFC 1408 VAR/VALUE codes instead of the
+    /// (more common) BSD ones, which have the two swapped.
+    pub old_environ_rfc: bool,
+    /// Passive waits for the server to start option negotiation.
+    pub passive_negotiation: bool,
+    /// Backspace, ^C and ^Z send Erase Character, Interrupt Process and
+    /// Suspend Process instead of the plain control codes.
+    pub keyboard_specials: bool,
+    /// Return sends Telnet New Line (CR LF) rather than CR NUL.
+    pub return_sends_newline: bool,
+}
+
+impl Default for TelnetOptions {
+    fn default() -> Self {
+        Self {
+            terminal_type: "xterm".into(),
+            terminal_speed: "38400,38400".into(),
+            env: Vec::new(),
+            old_environ_rfc: false,
+            passive_negotiation: false,
+            keyboard_specials: false,
+            return_sends_newline: true,
+        }
+    }
+}
+
 // ─── Aggregates ────────────────────────────────────────────
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -211,6 +265,7 @@ pub struct SessionOptions {
     pub algorithms: AlgorithmOptions,
     pub data: DataOptions,
     pub forwarding: ForwardingOptions,
+    pub telnet: TelnetOptions,
 }
 
 /// Per-connection overrides. A `None` section uses the global default.
@@ -227,6 +282,8 @@ pub struct SessionOverrides {
     pub data: Option<DataOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forwarding: Option<ForwardingOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telnet: Option<TelnetOptions>,
 }
 
 impl SessionOverrides {
@@ -243,6 +300,7 @@ impl SessionOptions {
             algorithms: overrides.algorithms.clone().unwrap_or_else(|| global.algorithms.clone()),
             data: overrides.data.clone().unwrap_or_else(|| global.data.clone()),
             forwarding: overrides.forwarding.clone().unwrap_or_else(|| global.forwarding.clone()),
+            telnet: overrides.telnet.clone().unwrap_or_else(|| global.telnet.clone()),
         }
     }
 }

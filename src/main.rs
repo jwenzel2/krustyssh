@@ -9,6 +9,8 @@ mod keys;
 #[allow(dead_code)]
 mod models;
 #[allow(dead_code)]
+mod protocols;
+#[allow(dead_code)]
 mod ssh;
 #[allow(dead_code)]
 mod storage;

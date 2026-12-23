@@ -365,6 +365,7 @@ async fn run_session(
                     Ok(SshCommand::StopTunnel(id)) => {
                         tunnel_tasks.stop(&id);
                     }
+                    Ok(SshCommand::Special(_)) => {}
                     Ok(SshCommand::Disconnect) | Err(_) => {
                         let _ = channel.eof().await;
                         let sess = session_handle.lock().await;

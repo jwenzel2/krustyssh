@@ -1,8 +1,8 @@
 # Maintainer: Jeremiah Wenzel
 pkgname=krustyssh
-pkgver=4.8.1
+pkgver=4.9.0
 pkgrel=1
-pkgdesc="Qt6-based SSH client with tabbed terminals"
+pkgdesc="Qt6-based SSH, Telnet and serial client with tabbed terminals"
 arch=('x86_64')
 url="https://github.com/jeremiahwenzel/krustyssh"
 license=('custom')

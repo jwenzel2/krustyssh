@@ -124,6 +124,8 @@ const MAIN_WINDOW_H: &str = r#"
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
+#include <QButtonGroup>
+#include <QIntValidator>
 #include <functional>
 #include <memory>
 
@@ -2018,8 +2020,13 @@ void MainWindow::refreshConnectionList()
             b->installEventFilter(this);
             return b;
         };
-        auto *sshBtn = makeAction("SSH", {"utilities-terminal", "terminal"}, ActionGlyph::Terminal);
+        // The terminal button opens whichever protocol the connection uses;
+        // SFTP needs SSH, so it is disabled for Telnet and Serial.
+        int protocol = m_controller->connection_protocol(realIndex);
+        const char *termLabel = protocol == 1 ? "Telnet" : protocol == 2 ? "Serial" : "SSH";
+        auto *sshBtn = makeAction(termLabel, {"utilities-terminal", "terminal"}, ActionGlyph::Terminal);
         auto *sftpBtn = makeAction("SFTP", {"folder"}, ActionGlyph::Folder);
+        sftpBtn->setEnabled(protocol == 0);
         auto *editBtn = makeAction("Edit", {"document-edit", "edit-entry"}, ActionGlyph::Edit);
         auto *delBtn = makeAction("Delete", {"edit-delete", "user-trash"}, ActionGlyph::Trash);
 
@@ -2073,6 +2080,8 @@ void MainWindow::showPasswordDialog(int connIndex, bool isSftp)
     }
 
     QString connName = m_controller->get_connection_name(connIndex);
+    int protocol = m_controller->connection_protocol(connIndex);
+    if (isSftp && protocol != 0) return;
 
     if (isSftp) {
         QString result = m_controller->start_sftp_session(connIndex, password, keyPassphrase);
@@ -2084,7 +2093,8 @@ void MainWindow::showPasswordDialog(int connIndex, bool isSftp)
     } else {
         QString result = m_controller->start_ssh_session(connIndex, password, keyPassphrase);
         if (result.startsWith("ERROR:")) {
-            QMessageBox::critical(this, "SSH Error", result.mid(6));
+            QString title = protocol == 1 ? "Telnet Error" : protocol == 2 ? "Serial Error" : "SSH Error";
+            QMessageBox::critical(this, title, result.mid(6));
         } else {
             addTerminalTab(result, connName);
         }
@@ -2242,6 +2252,9 @@ struct OptionPage {
     QString path;     // tree path, e.g. "SSH/Ciphers"
     QString section;  // SessionOptions section the page edits
     QWidget *widget;
+    // Protocols ("ssh", "telnet", "serial") the page applies to; empty = all.
+    // The connection editor hides pages that do not apply.
+    QStringList protocols = QStringList();
 };
 
 namespace {
@@ -2450,9 +2463,18 @@ public:
         buildAlgorithms(catalog["algorithms"].toObject());
         buildData(catalog["tty_modes"].toArray());
         buildForwarding();
+        buildTelnet();
     }
 
     QList<OptionPage> pages() const { return m_pages; }
+
+    // Show only what applies to one protocol (connection editor). Pages are
+    // hidden by the caller from OptionPage::protocols; this hides rows
+    // inside shared pages.
+    void setProtocol(const QString &proto)
+    {
+        for (const auto &hook : m_protocolHooks) hook(proto);
+    }
 
     // `global` is the full global session object; `overrides` holds the
     // sections this connection overrides (empty in Preferences).
@@ -2490,6 +2512,7 @@ private:
     QMap<QString, std::function<QJsonObject()>> m_savers;
     QMap<QString, QList<QCheckBox *>> m_overrideChecks;
     QMap<QString, QList<QWidget *>> m_bodies;
+    QList<std::function<void(const QString &)>> m_protocolHooks;
 
     bool isOverridden(const QString &sec) const
     {
@@ -2509,7 +2532,8 @@ private:
 
     // Create a page and return the form layout for its body.
     QFormLayout *addPage(const QString &path, const QString &section, const QString &title,
-                         const QString &blurb = QString())
+                         const QString &blurb = QString(),
+                         const QStringList &protocols = QStringList())
     {
         auto *page = new QWidget();
         auto *outer = new QVBoxLayout(page);
@@ -2541,7 +2565,7 @@ private:
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);
         scroll->setWidget(page);
-        m_pages.append({path, section, scroll});
+        m_pages.append({path, section, scroll, protocols});
         return form;
     }
 
@@ -2620,6 +2644,31 @@ private:
         auto *linkTips = new QCheckBox("Show link tooltips");
         b->addRow("", linkTips);
 
+        auto *ld = addPage("Terminal/Line discipline", "terminal", "Line discipline",
+                           "Local echo shows what you type without waiting for the other end; "
+                           "local line editing holds each line until Return so it can be corrected "
+                           "with Backspace, Ctrl+U (erase line) and Ctrl+W (erase word). "
+                           "Auto turns both off for SSH and Serial, and lets Telnet servers decide.");
+        auto makeLdisc = []() {
+            auto *c = new QComboBox();
+            c->addItem("Auto", 0);
+            c->addItem("Force on", 1);
+            c->addItem("Force off", 2);
+            return c;
+        };
+        auto *localEcho = makeLdisc();
+        ld->addRow("Local echo:", localEcho);
+        auto *localEdit = makeLdisc();
+        ld->addRow("Local line editing:", localEdit);
+        auto *crInLf = new QCheckBox("Implicit CR in every LF");
+        crInLf->setToolTip("Treat each received line feed as carriage return + line feed. "
+                           "Useful for devices that end lines with LF only.");
+        ld->addRow("", crInLf);
+        auto *lfInCr = new QCheckBox("Implicit LF in every CR");
+        lfInCr->setToolTip("Treat each received carriage return as carriage return + line feed. "
+                           "Useful for devices that end lines with CR only.");
+        ld->addRow("", lfInCr);
+
         m_loaders["terminal"] = [=](const QJsonObject &o) {
             font->setCurrentFont(QFont(o["font_family"].toString("Monospace")));
             fontSize->setValue(o["font_size"].toInt(13));
@@ -2642,6 +2691,10 @@ private:
             trimPaste->setChecked(o["trim_pasted_newlines"].toBool(false));
             osc8->setChecked(o["osc8_links"].toBool(true));
             linkTips->setChecked(o["link_tooltips"].toBool(true));
+            selectData(localEcho, o["local_echo"].toInt(0));
+            selectData(localEdit, o["local_line_editing"].toInt(0));
+            crInLf->setChecked(o["implicit_cr_in_lf"].toBool(false));
+            lfInCr->setChecked(o["implicit_lf_in_cr"].toBool(false));
         };
         m_savers["terminal"] = [=]() {
             QJsonObject o;
@@ -2663,6 +2716,10 @@ private:
             o["trim_pasted_newlines"] = trimPaste->isChecked();
             o["osc8_links"] = osc8->isChecked();
             o["link_tooltips"] = linkTips->isChecked();
+            o["local_echo"] = localEcho->currentData().toInt();
+            o["local_line_editing"] = localEdit->currentData().toInt();
+            o["implicit_cr_in_lf"] = crInLf->isChecked();
+            o["implicit_lf_in_cr"] = lfInCr->isChecked();
             return o;
         };
     }
@@ -2671,11 +2728,12 @@ private:
     void buildConnection()
     {
         auto *f = addPage("Connection", "connection", "Connection",
-                          "How the TCP connection is opened and kept alive. Applies to new sessions.");
+                          "How the TCP connection is opened and kept alive. Applies to new SSH and "
+                          "Telnet sessions.", {"ssh", "telnet"});
         auto *connectTimeout = makeSpin(0, 600, " s", "Wait indefinitely");
         f->addRow("Connect timeout:", connectTimeout);
         auto *keepalive = makeSpin(0, 3600, " s", "Disabled");
-        keepalive->setToolTip("Send a keepalive when nothing has been received for this long.");
+        keepalive->setToolTip("Send a keepalive (an SSH keepalive request, or a Telnet NOP) at this interval.");
         f->addRow("Keepalive interval:", keepalive);
         auto *keepaliveMax = makeSpin(1, 100);
         keepaliveMax->setToolTip("Disconnect after this many unanswered keepalives.");
@@ -2694,6 +2752,13 @@ private:
         auto *rekeyData = makeSpin(1, 1024, " MiB");
         rf->addRow("Max data before rekey:", rekeyData);
         f->addRow(rekeyGroup);
+
+        // Telnet has no keepalive replies or key exchange.
+        m_protocolHooks.append([=](const QString &proto) {
+            bool ssh = proto == "ssh";
+            f->setRowVisible(keepaliveMax, ssh);
+            f->setRowVisible(rekeyGroup, ssh);
+        });
 
         m_loaders["connection"] = [=](const QJsonObject &o) {
             connectTimeout->setValue(o["connect_timeout_secs"].toInt(30));
@@ -2723,7 +2788,7 @@ private:
         auto *f = addPage("SSH", "algorithms", "SSH protocol",
                           "Algorithm preferences are tried in order; the first one the server also "
                           "supports is used. Weak algorithms are off by default — enable them only "
-                          "for servers that support nothing better.");
+                          "for servers that support nothing better.", {"ssh"});
         auto *compression = new QCheckBox("Enable compression (zlib)");
         compression->setToolTip("Helps on slow links; costs CPU on fast ones.");
         f->addRow("", compression);
@@ -2738,7 +2803,8 @@ private:
         QMap<QString, std::shared_ptr<AlgoList>> lists;
         for (const Spec &s : specs) {
             auto *pf = addPage(s.path, "algorithms", s.title,
-                               "Tick to allow; reorder with Up/Down. The top entry is preferred.");
+                               "Tick to allow; reorder with Up/Down. The top entry is preferred.",
+                               {"ssh"});
             auto list = std::make_shared<AlgoList>(cat[s.key].toArray());
             pf->addRow(list->widget);
             lists[s.key] = list;
@@ -2761,7 +2827,7 @@ private:
     // ── Data ──
     void buildData(const QJsonArray &ttyCatalog)
     {
-        auto *f = addPage("SSH/Data", "data", "Data sent to the server");
+        auto *f = addPage("SSH/Data", "data", "Data sent to the server", QString(), {"ssh"});
         auto *termType = new QComboBox();
         termType->setEditable(true);
         termType->addItems({"xterm-256color", "xterm", "vt100", "vt220", "linux", "screen-256color", "tmux-256color"});
@@ -2791,7 +2857,7 @@ private:
         auto *tf = addPage("SSH/TTY modes", "data", "Terminal modes",
                            "Sent with the pseudo-terminal request. Leave empty to use the server's defaults. "
                            "Control characters are given as numbers (e.g. VERASE 127 for ^?, 8 for ^H); "
-                           "flags as 0 or 1.");
+                           "flags as 0 or 1.", {"ssh"});
         auto tty = std::make_shared<PairTable>("Mode", "Value", ttyNames, ttyTips);
         tf->addRow(tty->widget);
 
@@ -2845,7 +2911,7 @@ private:
     {
         auto *f = addPage("SSH/Forwarding", "forwarding", "Agent and X11 forwarding",
                           "Only forward to servers you trust: their administrators can use your "
-                          "agent's keys or your X display while you are connected.");
+                          "agent's keys or your X display while you are connected.", {"ssh"});
         auto *agent = new QCheckBox("Allow agent forwarding");
         agent->setToolTip("Lets the remote side use keys held by the local ssh-agent ($SSH_AUTH_SOCK).");
         f->addRow("", agent);
@@ -2875,6 +2941,88 @@ private:
             o["x11_forwarding"] = x11->isChecked();
             o["x11_display"] = display->text().trimmed();
             o["x11_auth_protocol"] = proto->currentText();
+            return o;
+        };
+    }
+
+    // ── Telnet ──
+    void buildTelnet()
+    {
+        auto *f = addPage("Telnet", "telnet", "Telnet",
+                          "Options negotiated with Telnet servers. Telnet is not encrypted: "
+                          "anything you type, including passwords, can be read on the network.",
+                          {"telnet"});
+        auto *termType = new QComboBox();
+        termType->setEditable(true);
+        termType->addItems({"xterm", "xterm-256color", "vt100", "vt220", "ansi", "linux"});
+        termType->setToolTip("Sent when the server asks for the terminal type (TERMINAL-TYPE).");
+        f->addRow("Terminal type:", termType);
+        auto *termSpeed = new QLineEdit();
+        termSpeed->setToolTip("Sent when the server asks for the terminal speed (TERMINAL-SPEED), "
+                              "as transmit,receive.");
+        f->addRow("Terminal speeds:", termSpeed);
+
+        auto env = std::make_shared<PairTable>("Variable", "Value");
+        f->addRow(new QLabel("Environment variables:"));
+        f->addRow(env->widget);
+        f->addRow(noteLabel("Sent with NEW-ENVIRON or OLD-ENVIRON. The auto-login username on the "
+                            "General page is sent as USER."));
+
+        auto *environBox = new QGroupBox("Handling of OLD_ENVIRON ambiguity");
+        auto *el = new QVBoxLayout(environBox);
+        auto *environBsd = new QRadioButton("BSD (commonplace)");
+        auto *environRfc = new QRadioButton("RFC 1408 (unusual)");
+        el->addWidget(environBsd);
+        el->addWidget(environRfc);
+        f->addRow(environBox);
+
+        auto *negBox = new QGroupBox("Telnet negotiation mode");
+        auto *nl = new QVBoxLayout(negBox);
+        auto *negPassive = new QRadioButton("Passive (wait for the server to start negotiating)");
+        auto *negActive = new QRadioButton("Active (start negotiating when connected)");
+        nl->addWidget(negPassive);
+        nl->addWidget(negActive);
+        f->addRow(negBox);
+
+        auto *kbSpecials = new QCheckBox("Keyboard sends Telnet special commands");
+        kbSpecials->setToolTip("Backspace sends Erase Character, Ctrl+C sends Interrupt Process and "
+                               "Ctrl+Z sends Suspend Process, instead of the control codes.");
+        f->addRow("", kbSpecials);
+        auto *newline = new QCheckBox("Return key sends Telnet New Line instead of ^M");
+        newline->setToolTip("Send CR LF for Return. When off, Return sends CR NUL.");
+        f->addRow("", newline);
+
+        m_loaders["telnet"] = [=](const QJsonObject &o) {
+            termType->setCurrentText(o["terminal_type"].toString("xterm"));
+            termSpeed->setText(o["terminal_speed"].toString("38400,38400"));
+            env->clear();
+            for (const auto &v : o["env"].toArray())
+                env->addRow(v.toObject()["name"].toString(), v.toObject()["value"].toString());
+            (o["old_environ_rfc"].toBool(false) ? environRfc : environBsd)->setChecked(true);
+            (o["passive_negotiation"].toBool(false) ? negPassive : negActive)->setChecked(true);
+            kbSpecials->setChecked(o["keyboard_specials"].toBool(false));
+            newline->setChecked(o["return_sends_newline"].toBool(true));
+        };
+        m_savers["telnet"] = [=]() {
+            QJsonObject o;
+            QString tt = termType->currentText().trimmed();
+            o["terminal_type"] = tt.isEmpty() ? QString("xterm") : tt;
+            QString ts = termSpeed->text().trimmed();
+            o["terminal_speed"] = ts.isEmpty() ? QString("38400,38400") : ts;
+            QJsonArray envArr;
+            for (int r = 0; r < env->table->rowCount(); ++r) {
+                QString k = env->keyAt(r);
+                if (k.isEmpty()) continue;
+                QJsonObject e;
+                e["name"] = k;
+                e["value"] = env->valueAt(r);
+                envArr.append(e);
+            }
+            o["env"] = envArr;
+            o["old_environ_rfc"] = environRfc->isChecked();
+            o["passive_negotiation"] = negPassive->isChecked();
+            o["keyboard_specials"] = kbSpecials->isChecked();
+            o["return_sends_newline"] = newline->isChecked();
             return o;
         };
     }
@@ -2953,40 +3101,97 @@ void MainWindow::showConnectionDialog(int editIndex)
     form->addWidget(nameEdit, row, 1);
     row++;
 
-    form->addWidget(new QLabel("Hostname:"), row, 0);
+    // Connection type, as on PuTTY's Session page. The fields below and the
+    // option pages in the tree follow the selection.
+    form->addWidget(new QLabel("Connection type:"), row, 0);
+    auto *protoRow = new QHBoxLayout();
+    auto *protoGroup = new QButtonGroup(dlg);
+    const char *protoNames[] = {"SSH", "Telnet", "Serial"};
+    for (int p = 0; p < 3; ++p) {
+        auto *rb = new QRadioButton(protoNames[p]);
+        protoGroup->addButton(rb, p);
+        protoRow->addWidget(rb);
+    }
+    protoRow->addStretch();
+    protoGroup->button(0)->setChecked(true);
+    form->addLayout(protoRow, row, 1);
+    row++;
+
+    // A label and field on one row, so both can be shown or hidden.
+    auto addField = [&](const QString &label, QWidget *field) {
+        auto *l = new QLabel(label);
+        form->addWidget(l, row, 0);
+        form->addWidget(field, row, 1);
+        row++;
+        return l;
+    };
+
     auto *hostEdit = new QLineEdit();
-    form->addWidget(hostEdit, row, 1);
-    row++;
-
-    form->addWidget(new QLabel("Port:"), row, 0);
+    auto *hostLabel = addField("Hostname:", hostEdit);
     auto *portEdit = new QLineEdit("22");
-    form->addWidget(portEdit, row, 1);
-    row++;
+    portEdit->setValidator(new QIntValidator(1, 65535, portEdit));
+    auto *portLabel = addField("Port:", portEdit);
 
-    form->addWidget(new QLabel("Username:"), row, 0);
+    auto *serialLine = new QComboBox();
+    serialLine->setEditable(true);
+    {
+        // Likely devices first; the path can also be typed in.
+        QStringList found;
+        QDir byId("/dev/serial/by-id");
+        for (const QFileInfo &fi : byId.entryInfoList(QDir::AllEntries | QDir::System | QDir::NoDotAndDotDot, QDir::Name))
+            found << fi.absoluteFilePath();
+        QDir dev("/dev");
+        for (const char *pattern : {"ttyUSB*", "ttyACM*", "ttyAMA*", "rfcomm*", "ttyS*"}) {
+            QStringList names = dev.entryList({pattern}, QDir::System);
+            std::sort(names.begin(), names.end(), [](const QString &a, const QString &b) {
+                QString pa = a, pb = b;
+                while (!pa.isEmpty() && pa.back().isDigit()) pa.chop(1);
+                while (!pb.isEmpty() && pb.back().isDigit()) pb.chop(1);
+                if (pa != pb) return a < b;
+                return a.mid(pa.size()).toInt() < b.mid(pb.size()).toInt();
+            });
+            for (const QString &n : names) found << "/dev/" + n;
+        }
+        serialLine->addItems(found);
+        serialLine->setCurrentText(found.isEmpty() ? QString("/dev/ttyS0") : found.first());
+    }
+    serialLine->setToolTip("Serial device, e.g. /dev/ttyUSB0. Opening it needs membership of the "
+                           "'uucp' or 'dialout' group on most distributions.");
+    auto *serialLineLabel = addField("Serial line:", serialLine);
+
+    auto *serialSpeed = new QComboBox();
+    serialSpeed->setEditable(true);
+    serialSpeed->addItems({"300", "1200", "2400", "4800", "9600", "19200", "38400", "57600",
+                           "115200", "230400", "460800", "921600"});
+    serialSpeed->setValidator(new QIntValidator(1, 100000000, serialSpeed));
+    serialSpeed->setCurrentText("9600");
+    serialSpeed->setToolTip("Baud rate. Any value the device supports can be typed in.");
+    auto *serialSpeedLabel = addField("Speed (baud):", serialSpeed);
+
     auto *userEdit = new QLineEdit();
-    form->addWidget(userEdit, row, 1);
-    row++;
+    auto *userLabel = addField("Username:", userEdit);
 
-    form->addWidget(new QLabel("Auth Method:"), row, 0);
     auto *authCombo = new QComboBox();
     authCombo->addItem("Password");
     authCombo->addItem("Public Key");
     authCombo->addItem("Both");
-    form->addWidget(authCombo, row, 1);
-    row++;
+    auto *authLabel = addField("Auth Method:", authCombo);
 
-    form->addWidget(new QLabel("SSH Key:"), row, 0);
     auto *keyCombo = new QComboBox();
     int keyComboCount = m_controller->get_key_combo_count();
     for (int k = 0; k < keyComboCount; ++k) {
         keyCombo->addItem(m_controller->get_key_combo_label(k));
     }
-    form->addWidget(keyCombo, row, 1);
-    row++;
+    auto *keyLabel = addField("SSH Key:", keyCombo);
 
     auto *cloudflareCheck = new QCheckBox("Use Cloudflare Tunnel");
     form->addWidget(cloudflareCheck, row, 0, 1, 2);
+    row++;
+
+    auto *telnetNote = noteLabel("Telnet is not encrypted: anything you type, including passwords, "
+                                 "can be read on the network. Use it only on trusted networks or "
+                                 "for equipment that offers nothing else.");
+    form->addWidget(telnetNote, row, 0, 1, 2);
     row++;
 
     // Local port forwards (ssh -L), started each time the terminal connects.
@@ -3083,14 +3288,100 @@ void MainWindow::showConnectionDialog(int editIndex)
         updateFwdButtons();
     });
 
+    // Serial line settings (per connection, like PuTTY's Connection > Serial).
+    auto *serialPage = new QWidget();
+    auto *serialOuter = new QVBoxLayout(serialPage);
+    auto *serialHeading = new QLabel("Serial line");
+    {
+        QFont f = serialHeading->font();
+        f.setBold(true);
+        f.setPointSizeF(f.pointSizeF() * 1.15);
+        serialHeading->setFont(f);
+    }
+    serialOuter->addWidget(serialHeading);
+    serialOuter->addWidget(noteLabel("The device and speed are set on the General page. "
+                                     "These must match the device at the other end."));
+    auto *serialForm = new QFormLayout();
+    serialOuter->addLayout(serialForm);
+    serialOuter->addStretch();
+    auto *dataBits = new QComboBox();
+    for (int b = 5; b <= 8; ++b) dataBits->addItem(QString::number(b), b);
+    serialForm->addRow("Data bits:", dataBits);
+    auto *stopBits = new QComboBox();
+    stopBits->addItem("1", 2);
+    stopBits->addItem("1.5", 3);
+    stopBits->addItem("2", 4);
+    stopBits->setToolTip("Linux has no 1.5 stop bits setting; 1.5 is sent as 2, as PuTTY does.");
+    serialForm->addRow("Stop bits:", stopBits);
+    auto *parity = new QComboBox();
+    for (const char *p : {"None", "Odd", "Even", "Mark", "Space"}) parity->addItem(p, QString(p));
+    serialForm->addRow("Parity:", parity);
+    auto *flow = new QComboBox();
+    flow->addItem("None", QString("None"));
+    flow->addItem("XON/XOFF", QString("XonXoff"));
+    flow->addItem("RTS/CTS", QString("RtsCts"));
+    flow->setToolTip("DSR/DTR flow control is not available on Linux.");
+    serialForm->addRow("Flow control:", flow);
+    selectData(dataBits, 8);
+    selectData(stopBits, 2);
+    selectData(parity, QString("None"));
+    selectData(flow, QString("XonXoff"));
+
     QJsonObject globalSession = parseJsonObject(m_controller->get_preferences_json())["session"].toObject();
     SessionOptionsEditor optionsEditor(dlg, parseJsonObject(m_controller->get_option_catalog_json()), true);
     QList<OptionPage> optionPages;
     optionPages.append({"General", "", generalPage});
+    optionPages.append({"Serial", "", serialPage, {"serial"}});
     optionPages.append(optionsEditor.pages());
     addPagesToTree(categoryTree, pageStack, optionPages);
     categoryTree->setCurrentItem(categoryTree->topLevelItem(0));
     optionsEditor.load(globalSession);
+
+    // Show only the fields and pages that apply to the selected protocol.
+    QMap<int, QStringList> pageProtocols;
+    for (const OptionPage &p : optionPages) pageProtocols[pageStack->indexOf(p.widget)] = p.protocols;
+    auto lastProto = std::make_shared<int>(0);
+    auto applyProtocol = [=, &optionsEditor](int proto) {
+        const QString key = proto == 1 ? "telnet" : proto == 2 ? "serial" : "ssh";
+        const bool ssh = proto == 0, net = proto != 2, serial = proto == 2;
+        for (QWidget *w : {(QWidget *)hostLabel, (QWidget *)hostEdit, (QWidget *)portLabel,
+                           (QWidget *)portEdit, (QWidget *)userLabel, (QWidget *)userEdit})
+            w->setVisible(net);
+        for (QWidget *w : {(QWidget *)serialLineLabel, (QWidget *)serialLine,
+                           (QWidget *)serialSpeedLabel, (QWidget *)serialSpeed})
+            w->setVisible(serial);
+        for (QWidget *w : {(QWidget *)authLabel, (QWidget *)authCombo, (QWidget *)keyLabel,
+                           (QWidget *)keyCombo, (QWidget *)cloudflareCheck, (QWidget *)fwdGroup})
+            w->setVisible(ssh);
+        telnetNote->setVisible(proto == 1);
+        userLabel->setText(ssh ? "Username:" : "Auto-login username:");
+        userEdit->setPlaceholderText(ssh ? QString() : QString("Optional; sent to the server as USER"));
+
+        // Follow the protocol's default port unless one was typed in.
+        auto defaultPort = [](int p) { return p == 1 ? 23 : 22; };
+        if (net && proto != *lastProto) {
+            QString cur = portEdit->text().trimmed();
+            if (cur.isEmpty() || cur.toInt() == defaultPort(*lastProto))
+                portEdit->setText(QString::number(defaultPort(proto)));
+        }
+        *lastProto = proto;
+
+        optionsEditor.setProtocol(key);
+        std::function<void(QTreeWidgetItem *)> walk = [&](QTreeWidgetItem *it) {
+            QStringList ps = pageProtocols.value(it->data(0, Qt::UserRole).toInt());
+            it->setHidden(!ps.isEmpty() && !ps.contains(key));
+            for (int c = 0; c < it->childCount(); ++c) walk(it->child(c));
+        };
+        for (int i = 0; i < categoryTree->topLevelItemCount(); ++i) walk(categoryTree->topLevelItem(i));
+        QTreeWidgetItem *cur = categoryTree->currentItem();
+        for (QTreeWidgetItem *it = cur; it; it = it->parent())
+            if (it->isHidden()) { categoryTree->setCurrentItem(categoryTree->topLevelItem(0)); break; }
+    };
+    // idToggled rather than idClicked, so keyboard and accessibility
+    // changes are followed too.
+    QObject::connect(protoGroup, &QButtonGroup::idToggled, dlg, [applyProtocol](int id, bool on) {
+        if (on) applyProtocol(id);
+    });
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     dlgLayout->addWidget(buttons);
@@ -3107,6 +3398,21 @@ void MainWindow::showConnectionDialog(int editIndex)
             hostEdit->setText(obj["hostname"].toString());
             portEdit->setText(QString::number(obj["port"].toInt()));
             userEdit->setText(obj["username"].toString());
+
+            QString protoStr = obj["protocol"].toString("Ssh");
+            int proto = protoStr == "Telnet" ? 1 : protoStr == "Serial" ? 2 : 0;
+            *lastProto = proto; // before checking, so the saved port is kept
+            protoGroup->button(proto)->setChecked(true);
+
+            QJsonObject ser = obj["serial"].toObject();
+            if (!ser.isEmpty()) {
+                serialLine->setCurrentText(ser["line"].toString("/dev/ttyS0"));
+                serialSpeed->setCurrentText(QString::number(ser["speed"].toInt(9600)));
+                selectData(dataBits, ser["data_bits"].toInt(8));
+                selectData(stopBits, ser["stop_halfbits"].toInt(2));
+                selectData(parity, ser["parity"].toString("None"));
+                selectData(flow, ser["flow_control"].toString("XonXoff"));
+            }
 
             QString authStr = obj["auth_method"].toString();
             if (authStr == "Password") authCombo->setCurrentIndex(0);
@@ -3128,6 +3434,7 @@ void MainWindow::showConnectionDialog(int editIndex)
             optionsEditor.load(globalSession, obj["overrides"].toObject());
         }
     }
+    applyProtocol(protoGroup->checkedId());
 
     if (dlg->exec() == QDialog::Accepted) {
         QString name = nameEdit->text().trimmed();
@@ -3137,8 +3444,18 @@ void MainWindow::showConnectionDialog(int editIndex)
         int authMethod = authCombo->currentIndex();
         int keyIndex = keyCombo->currentIndex();
         bool useCloudflare = cloudflareCheck->isChecked();
+        int protocol = protoGroup->checkedId();
 
-        if (port <= 0 || port > 65535) port = 22;
+        if (port <= 0 || port > 65535) port = protocol == 1 ? 23 : 22;
+
+        QJsonObject serial;
+        serial["line"] = serialLine->currentText().trimmed();
+        serial["speed"] = serialSpeed->currentText().toInt();
+        serial["data_bits"] = dataBits->currentData().toInt();
+        serial["stop_halfbits"] = stopBits->currentData().toInt();
+        serial["parity"] = parity->currentData().toString();
+        serial["flow_control"] = flow->currentData().toString();
+        QString serialJson = QString::fromUtf8(QJsonDocument(serial).toJson(QJsonDocument::Compact));
 
         QJsonArray tunnels;
         for (int r = 0; r < fwdTree->topLevelItemCount(); ++r)
@@ -3149,8 +3466,8 @@ void MainWindow::showConnectionDialog(int editIndex)
             QJsonDocument(optionsEditor.overridesJson()).toJson(QJsonDocument::Compact));
 
         QString result = m_controller->save_connection(
-            name, host, port, user, useCloudflare, authMethod, keyIndex, tunnelsJson,
-            overridesJson, editIndex);
+            name, host, protocol, port, user, serialJson, useCloudflare, authMethod, keyIndex,
+            tunnelsJson, overridesJson, editIndex);
         if (!result.isEmpty()) {
             QMessageBox::critical(this, "Error", result);
         } else {
@@ -3738,8 +4055,11 @@ void MainWindow::addTerminalTab(const QString &sessionId, const QString &title)
     // Clipboard: right-click context menu plus Ctrl+Shift+C / Ctrl+Shift+V
     // (and Shift+Insert) shortcuts. Plain Ctrl+C / Ctrl+V must keep going to
     // the remote shell. Middle-click pastes the X primary selection natively.
+    // Telnet and Serial offer protocol special commands (Break, AYT, ...).
+    QJsonArray specials = QJsonDocument::fromJson(
+        m_controller->get_special_commands_json(sessionId).toUtf8()).array();
     term->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(term, &QWidget::customContextMenuRequested, this, [term](const QPoint &pos) {
+    connect(term, &QWidget::customContextMenuRequested, this, [this, term, sessionId, specials](const QPoint &pos) {
         QMenu menu(term);
         auto *copyAct = menu.addAction(QIcon::fromTheme("edit-copy"), "Copy");
         copyAct->setShortcut(QKeySequence("Ctrl+Shift+C"));
@@ -3749,6 +4069,18 @@ void MainWindow::addTerminalTab(const QString &sessionId, const QString &title)
         pasteAct->setEnabled(!QApplication::clipboard()->text().isEmpty());
         menu.addSeparator();
         auto *clearAct = menu.addAction(QIcon::fromTheme("edit-clear"), "Clear Scrollback");
+
+        if (!specials.isEmpty()) {
+            menu.addSeparator();
+            QMenu *sub = menu.addMenu("Special Command");
+            for (const auto &v : specials) {
+                QJsonObject sp = v.toObject();
+                QString name = sp["name"].toString();
+                sub->addAction(sp["label"].toString(), this, [this, sessionId, name]() {
+                    m_controller->send_special(sessionId, name);
+                });
+            }
+        }
 
         // Link actions (open URL, copy link address) for whatever is under the cursor
         QList<QAction*> filterActs = term->filterActions(pos);
@@ -3881,7 +4213,9 @@ void MainWindow::onPollEvents()
             }
         } else if (type == "error") {
             QString msg = event["message"].toString();
-            QMessageBox::warning(this, "SSH Error", msg);
+            QString proto = m_controller->get_session_protocol(session);
+            QString title = proto == "telnet" ? "Telnet Error" : proto == "serial" ? "Serial Error" : "SSH Error";
+            QMessageBox::warning(this, title, msg);
         } else if (type == "tunnel_established") {
             statusBar()->showMessage(QString("Port forward '%1' active: %2 \u2192 %3")
                 .arg(event["name"].toString(), event["listen"].toString(),
@@ -3932,7 +4266,7 @@ extern "C" int krustyssh_run_qt(int argc, char **argv)
 {
     QApplication app(argc, argv);
     app.setApplicationName("krustyssh");
-    app.setApplicationVersion("4.7.0");
+    app.setApplicationVersion("4.9.0");
     app.setDesktopFileName("krustyssh");
 
     // Application icon — try the XDG icon theme first (populated when the

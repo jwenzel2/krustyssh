@@ -29,8 +29,10 @@ pub mod ffi {
             self: Pin<&mut AppController>,
             name: &QString,
             hostname: &QString,
+            protocol: i32,
             port: i32,
             username: &QString,
+            serial_json: &QString,
             use_cloudflare: bool,
             auth_method: i32,
             key_index: i32,
@@ -198,6 +200,21 @@ pub mod ffi {
 
         #[qinvokable]
         fn find_key_combo_index(self: Pin<&mut AppController>, key_id: &QString) -> i32;
+
+        /// 0 = SSH, 1 = Telnet, 2 = Serial.
+        #[qinvokable]
+        fn connection_protocol(self: Pin<&mut AppController>, index: i32) -> i32;
+
+        /// "ssh", "telnet" or "serial".
+        #[qinvokable]
+        fn get_session_protocol(self: Pin<&mut AppController>, session_id: &QString) -> QString;
+
+        /// [{name,label}] of the special commands the session's protocol offers.
+        #[qinvokable]
+        fn get_special_commands_json(self: Pin<&mut AppController>, session_id: &QString) -> QString;
+
+        #[qinvokable]
+        fn send_special(self: Pin<&mut AppController>, session_id: &QString, name: &QString);
     }
 }
 
@@ -210,8 +227,9 @@ use cxx_qt_lib::QString;
 
 use crate::app::SharedState;
 use crate::config::Settings;
-use crate::models::connection::AuthMethod;
+use crate::models::connection::{AuthMethod, Protocol, SerialConfig};
 use crate::models::options::{SessionOptions, SessionOverrides};
+use crate::protocols::ldisc::{self, Ldisc};
 use crate::ui::connection_list;
 use crate::ui::dialogs;
 use crate::ui::types::ConnectionItem;
@@ -232,6 +250,11 @@ struct SessionState {
     tunnels: Vec<crate::models::tunnel::TunnelConfig>,
     /// Effective options (global defaults + connection overrides).
     options: SessionOptions,
+    protocol: Protocol,
+    /// Local echo / line editing between the keyboard and the backend.
+    ldisc: Option<Ldisc>,
+    /// Locally echoed bytes waiting for the next poll.
+    pending_echo: Vec<u8>,
 }
 
 /// Inner mutable state behind Arc<Mutex> to keep the QObject struct Unpin.
@@ -295,17 +318,15 @@ impl ffi::AppController {
         i.state.as_ref()
             .and_then(|s| {
                 let store = s.profile_store.lock().unwrap();
-                store.profiles.get(index as usize).map(|p| {
-                    QString::from(&format!("{}@{}:{}", p.username, p.hostname, p.port)[..])
-                })
+                store.profiles.get(index as usize).map(|p| QString::from(&p.subtitle()[..]))
             })
             .unwrap_or_default()
     }
 
     fn save_connection(
         self: Pin<&mut Self>,
-        name: &QString, hostname: &QString, port: i32, username: &QString,
-        use_cloudflare: bool, auth_method: i32, key_index: i32, tunnels_json: &QString,
+        name: &QString, hostname: &QString, protocol: i32, port: i32, username: &QString,
+        serial_json: &QString, use_cloudflare: bool, auth_method: i32, key_index: i32, tunnels_json: &QString,
         overrides_json: &QString, editing_index: i32,
     ) -> QString {
         let state = with_state!(self, "Not initialized");
@@ -322,6 +343,15 @@ impl ffi::AppController {
                 Err(e) => return QString::from(&format!("Invalid connection options: {}", e)[..]),
             }
         };
+        let serial_str = serial_json.to_string();
+        let serial: SerialConfig = if serial_str.trim().is_empty() {
+            SerialConfig::default()
+        } else {
+            match serde_json::from_str(&serial_str) {
+                Ok(s) => s,
+                Err(e) => return QString::from(&format!("Invalid serial settings: {}", e)[..]),
+            }
+        };
         let (_, key_ids) = dialogs::build_key_names(&state);
         let (existing_id, existing_created_at) = if editing_index >= 0 {
             let store = state.profile_store.lock().unwrap();
@@ -331,9 +361,10 @@ impl ffi::AppController {
         } else { (None, None) };
 
         match dialogs::save_connection_profile(
-            &state, &name.to_string(), &hostname.to_string(), port as u16,
-            &username.to_string(), use_cloudflare, auth_method, &key_ids,
-            key_index, tunnels, overrides, existing_id, existing_created_at,
+            &state, &name.to_string(), &hostname.to_string(), Protocol::from_index(protocol),
+            port.clamp(0, 65535) as u16, &username.to_string(), serial, use_cloudflare,
+            auth_method, &key_ids, key_index, tunnels, overrides, existing_id,
+            existing_created_at,
         ) {
             Ok(()) => QString::from(""),
             Err(e) => QString::from(&e[..]),
@@ -559,15 +590,35 @@ impl ffi::AppController {
         let (event_tx, event_rx) = async_channel::bounded(256);
         let options = SessionOptions::resolve(&state.settings.lock().unwrap().session, &profile.overrides);
 
-        let tunnels = profile.tunnels.clone();
-        let cmd_tx = crate::ssh::session::spawn_session(
-            profile, password_opt, key_passphrase_opt, options.clone(), 80, 24, event_tx,
-        );
+        let protocol = profile.protocol;
+        let (tunnels, cmd_tx, auto_ldisc) = match protocol {
+            Protocol::Ssh => (
+                profile.tunnels.clone(),
+                crate::ssh::session::spawn_session(
+                    profile, password_opt, key_passphrase_opt, options.clone(), 80, 24, event_tx,
+                ),
+                (false, false),
+            ),
+            // Telnet starts out echoing and editing locally until the
+            // server negotiates otherwise, as PuTTY does.
+            Protocol::Telnet => (
+                Vec::new(),
+                crate::protocols::telnet::spawn_session(profile, options.clone(), 80, 24, event_tx),
+                (true, true),
+            ),
+            Protocol::Serial => (
+                Vec::new(),
+                crate::protocols::serial::spawn_session(profile, event_tx),
+                (false, false),
+            ),
+        };
+        let ldisc = Ldisc::new(&options.terminal, auto_ldisc.0, auto_ldisc.1);
 
         self.rust().inner.lock().unwrap().sessions.insert(session_id.clone(), SessionState {
             cmd_tx, event_rx, pty_master_fd: None, is_sftp: false,
             sftp_cmd_tx: None, sftp_event_rx: None, host_key_response_tx: None,
             sftp_conflict_response_tx: None, sftp_control: None, tunnels, options,
+            protocol, ldisc: Some(ldisc), pending_echo: Vec::new(),
         });
         QString::from(&session_id[..])
     }
@@ -581,6 +632,9 @@ impl ffi::AppController {
                 None => return QString::from("ERROR:Connection not found"),
             }
         };
+        if profile.protocol != Protocol::Ssh {
+            return QString::from("ERROR:SFTP is only available for SSH connections");
+        }
         let password_opt = { let p = password.to_string(); if p.is_empty() { None } else { Some(zeroize::Zeroizing::new(p)) } };
         let key_passphrase_opt = { let p = key_passphrase.to_string(); if p.is_empty() { None } else { Some(zeroize::Zeroizing::new(p)) } };
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -603,15 +657,27 @@ impl ffi::AppController {
             sftp_cmd_tx: Some(sftp_handle.cmd_tx), sftp_event_rx: Some(sftp_event_rx),
             host_key_response_tx: None, sftp_conflict_response_tx: None,
             sftp_control: Some(sftp_handle.control), tunnels: Vec::new(), options,
+            protocol: Protocol::Ssh, ldisc: None, pending_echo: Vec::new(),
         });
         QString::from(&session_id[..])
     }
 
     fn send_ssh_data(self: Pin<&mut Self>, session_id: &QString, data: &QString) {
         let sid = session_id.to_string();
-        let i = self.rust().inner.lock().unwrap();
-        if let Some(session) = i.sessions.get(&sid) {
-            let _ = session.cmd_tx.try_send(crate::app::SshCommand::SendData(data.to_string().into_bytes()));
+        let mut i = self.rust().inner.lock().unwrap();
+        if let Some(session) = i.sessions.get_mut(&sid) {
+            let bytes = data.to_string().into_bytes();
+            let send = match session.ldisc.as_mut() {
+                Some(l) => {
+                    let out = l.input(&bytes);
+                    session.pending_echo.extend(out.echo);
+                    out.send
+                }
+                None => bytes,
+            };
+            if !send.is_empty() {
+                let _ = session.cmd_tx.try_send(crate::app::SshCommand::SendData(send));
+            }
         }
     }
 
@@ -643,7 +709,10 @@ impl ffi::AppController {
         let i = self.rust().inner.lock().unwrap();
         i.state.as_ref().and_then(|s| {
             let store = s.profile_store.lock().unwrap();
-            store.profiles.get(index as usize).map(|p| matches!(p.auth_method, AuthMethod::Password | AuthMethod::Both))
+            store.profiles.get(index as usize).map(|p| {
+                p.protocol == Protocol::Ssh
+                    && matches!(p.auth_method, AuthMethod::Password | AuthMethod::Both)
+            })
         }).unwrap_or(false)
     }
 
@@ -652,6 +721,9 @@ impl ffi::AppController {
         i.state.as_ref().and_then(|s| {
             let store = s.profile_store.lock().unwrap();
             let profile = store.profiles.get(index as usize)?;
+            if profile.protocol != Protocol::Ssh || profile.auth_method == AuthMethod::Password {
+                return Some(false);
+            }
             let key_id = profile.key_pair_id?;
             let key_store = s.key_store.lock().unwrap();
             key_store.get(&key_id).map(|k| k.has_passphrase)
@@ -671,6 +743,13 @@ impl ffi::AppController {
             // Collect events first (to release the borrow for mutation)
             let mut ssh_events = Vec::new();
             let mut sftp_events = Vec::new();
+            if let Some(session) = i.sessions.get_mut(sid) {
+                if !session.pending_echo.is_empty() {
+                    let echo = std::mem::take(&mut session.pending_echo);
+                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, echo);
+                    events.push(json!({"session": sid, "type": "data", "data": b64}));
+                }
+            }
             if let Some(session) = i.sessions.get(sid) {
                 let mut bytes = 0;
                 for _ in 0..64 {
@@ -696,8 +775,24 @@ impl ffi::AppController {
                 let v = match &event {
                     crate::app::SshEvent::Connected => json!({"session": sid, "type": "connected"}),
                     crate::app::SshEvent::Data(data) => {
+                        let t = i.sessions.get(sid).map(|s| &s.options.terminal);
+                        let data = ldisc::translate_received(
+                            data,
+                            t.is_some_and(|t| t.implicit_cr_in_lf),
+                            t.is_some_and(|t| t.implicit_lf_in_cr),
+                        );
                         let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data);
                         json!({"session": sid, "type": "data", "data": b64})
+                    }
+                    crate::app::SshEvent::LineDiscipline { echo, edit } => {
+                        if let Some(session) = i.sessions.get_mut(sid) {
+                            if let Some(flush) = session.ldisc.as_mut().map(|l| l.set_auto(*echo, *edit)) {
+                                if !flush.is_empty() {
+                                    let _ = session.cmd_tx.try_send(crate::app::SshCommand::SendData(flush));
+                                }
+                            }
+                        }
+                        continue;
                     }
                     crate::app::SshEvent::Disconnected(reason) => json!({
                         "session": sid, "type": "disconnected",
@@ -974,5 +1069,38 @@ impl ffi::AppController {
             }
         }
         0
+    }
+
+    fn connection_protocol(self: Pin<&mut Self>, index: i32) -> i32 {
+        let i = self.rust().inner.lock().unwrap();
+        i.state.as_ref()
+            .and_then(|s| s.profile_store.lock().unwrap().profiles.get(index as usize).map(|p| p.protocol.index()))
+            .unwrap_or(0)
+    }
+
+    fn get_session_protocol(self: Pin<&mut Self>, session_id: &QString) -> QString {
+        let i = self.rust().inner.lock().unwrap();
+        let p = i.sessions.get(&session_id.to_string()).map(|s| s.protocol).unwrap_or_default();
+        QString::from(p.as_str())
+    }
+
+    fn get_special_commands_json(self: Pin<&mut Self>, session_id: &QString) -> QString {
+        let i = self.rust().inner.lock().unwrap();
+        let list: &[(&str, &str)] = match i.sessions.get(&session_id.to_string()).map(|s| s.protocol) {
+            Some(Protocol::Telnet) => crate::protocols::telnet::SPECIALS,
+            Some(Protocol::Serial) => crate::protocols::serial::SPECIALS,
+            _ => &[],
+        };
+        let v: Vec<serde_json::Value> = list.iter()
+            .map(|(name, label)| serde_json::json!({"name": name, "label": label}))
+            .collect();
+        QString::from(&serde_json::Value::Array(v).to_string()[..])
+    }
+
+    fn send_special(self: Pin<&mut Self>, session_id: &QString, name: &QString) {
+        let i = self.rust().inner.lock().unwrap();
+        if let Some(session) = i.sessions.get(&session_id.to_string()) {
+            let _ = session.cmd_tx.try_send(crate::app::SshCommand::Special(name.to_string()));
+        }
     }
 }

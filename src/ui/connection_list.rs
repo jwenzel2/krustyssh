@@ -15,12 +15,12 @@ pub fn build_connection_items(state: &SharedState, filter: &str) -> Vec<Connecti
             }
 
             let name = p.name.to_ascii_lowercase();
-            let subtitle = format!("{}@{}:{}", p.username, p.hostname, p.port).to_ascii_lowercase();
+            let subtitle = p.subtitle().to_ascii_lowercase();
             name.contains(&filter) || subtitle.contains(&filter)
         })
         .map(|(idx, p)| ConnectionItem {
             name: p.name.clone(),
-            subtitle: format!("{}@{}:{}", p.username, p.hostname, p.port),
+            subtitle: p.subtitle(),
             index: idx as i32,
         })
         .collect()

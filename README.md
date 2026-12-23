@@ -1,6 +1,6 @@
 # krustyssh
 
-A Linux SSH client built with Rust and Qt6. It gives you tabbed SSH terminals, a dual-pane SFTP file manager, SSH key management, and Cloudflare Tunnel support, and it follows your desktop's Qt theme (it is designed with KDE Plasma / Breeze in mind).
+A Linux SSH, Telnet, and serial terminal client built with Rust and Qt6. It gives you tabbed terminals, a dual-pane SFTP file manager, SSH key management, and Cloudflare Tunnel support, and it follows your desktop's Qt theme (it is designed with KDE Plasma / Breeze in mind).
 
 The UI is Qt Widgets driven from Rust through [cxx-qt](https://github.com/KDAB/cxx-qt), the terminal is [QTermWidget](https://github.com/lxqt/qtermwidget) (Qt6 build), and SSH/SFTP is handled by [russh](https://github.com/Eugeny/russh).
 
@@ -9,7 +9,12 @@ The UI is Qt Widgets driven from Rust through [cxx-qt](https://github.com/KDAB/c
 ## Features
 
 - **Saved connections** with name, host, port, username, and authentication by password, public key, or both. Passwords are asked for at connect time and are not saved.
-- **Tabbed SSH terminals** using QTermWidget.
+- **Tabbed terminals** using QTermWidget, for three connection types chosen in the connection editor (whose fields and option pages change to match):
+  - *SSH*, with all the features below
+  - *Telnet*, with the options PuTTY negotiates (echo, suppress go-ahead, binary, terminal type and speed, window size, NEW-ENVIRON and OLD-ENVIRON), an optional auto-login username sent as `USER`, and the Telnet special commands (Are You There, Break, Synch, Interrupt Process, and so on) in the terminal's right-click menu. Telnet is not encrypted.
+  - *Serial*, for a device such as `/dev/ttyUSB0`, with any baud rate, 5 to 8 data bits, 1, 1.5, or 2 stop bits, parity (none, odd, even, mark, space), and flow control (none, XON/XOFF, RTS/CTS). Break is in the right-click menu. Opening a serial device usually needs membership of the `uucp` or `dialout` group.
+
+  The terminal button in the sidebar opens whichever type the connection uses. The SFTP button is greyed out for Telnet and Serial connections.
 - **Dual-pane SFTP window** in the style of a desktop FTP client:
   - local and remote file panes with sizes, types, dates, permissions, and owners
   - upload and download by button, context menu, or drag and drop
@@ -24,7 +29,9 @@ The UI is Qt Widgets driven from Rust through [cxx-qt](https://github.com/KDAB/c
   - *Appearance*: UI font and size, sidebar button size, connection list text sizes
   - *Terminal*: font, color scheme, background opacity, cursor shape and blink, scroll bar position, margin, bold-as-bright, line drawing
   - *Terminal > Behaviour*: scrollback, bell (none, system beep, visual flash, or tab highlight and notification), key bindings, word characters for selection, multi-line paste confirmation, trimming pasted newlines, OSC 8 hyperlinks
-  - *Connection*: connect timeout, keepalive interval and limit, inactivity timeout, TCP_NODELAY, rekey time and data limits
+  - *Terminal > Line discipline*: local echo and local line editing (Auto, Force on, Force off), implicit CR in every LF, implicit LF in every CR
+  - *Connection*: connect timeout, keepalive interval and limit, inactivity timeout, TCP_NODELAY, rekey time and data limits (Telnet uses the timeouts, TCP_NODELAY, and sends NOP as its keepalive)
+  - *Telnet*: terminal type, terminal speeds, environment variables, BSD or RFC 1408 OLD-ENVIRON codes, passive or active negotiation, keyboard sending Telnet special commands, Return sending Telnet New Line
   - *SSH*: compression, plus ordered and checkable lists of key exchange, cipher, MAC, and host key algorithms (weak ones are off by default)
   - *SSH > Data*: `$TERM`, environment variables, a remote command to run instead of a shell, channel window and packet size
   - *SSH > TTY modes*: terminal modes sent with the pty request
@@ -132,6 +139,7 @@ krustyssh/
 │   ├── error.rs          # Error types
 │   ├── keys/             # Key generation and encrypted key storage
 │   ├── models/           # Connection, key, tunnel, and session option models
+│   ├── protocols/        # Telnet and serial backends, local echo/line editing
 │   ├── ssh/              # SSH sessions, SFTP, host keys, algorithms, agent/X11
 │   │                     # forwarding, Cloudflare Tunnel
 │   ├── storage/          # Saved connection profiles
@@ -153,7 +161,7 @@ Note that the Qt C++ code is not in separate `.cpp`/`.h` files: it lives as stri
 | QTermWidget (Qt6) | Terminal widget |
 | `russh`, `russh-keys`, `russh-sftp` | SSH protocol, key handling, and SFTP |
 | `ssh-key` | Key parsing and generation |
-| `nix` | PTY bridge between SSH channels and QTermWidget |
+| `nix` | PTY bridge to QTermWidget, and termios for serial lines |
 | `tokio` | Async runtime |
 | `aes-gcm`, `argon2` | Encrypted key backups |
 | `serde`, `serde_json` | Config and profile storage |
