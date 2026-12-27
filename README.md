@@ -9,7 +9,7 @@ The UI is Qt Widgets driven from Rust through [cxx-qt](https://github.com/KDAB/c
 ## Features
 
 - **Saved connections** with name, host, port, username, and authentication by password, public key, or both. Passwords are asked for at connect time and are not saved.
-- **Quick Connect** next to the `+` button for one-off temporary sessions that are not saved. Defaults to SSH with password authentication, and uniquely lets you load an SSH private key directly from a file on disk in addition to selecting keys from the Key Manager.
+- **Quick Connect** next to the `+` button for one-off temporary sessions that are not saved. Defaults to SSH with password authentication, and uniquely lets you load an SSH private key directly from a file on disk in addition to selecting keys from the Key Manager. Telnet and Serial open as plain terminals: no username is asked for or sent, and you log in at the remote prompt.
 - **Tabbed terminals** using QTermWidget, for three connection types chosen in the connection editor (whose fields and option pages change to match):
   - *SSH*, with all the features below
   - *Telnet*, with the options PuTTY negotiates (echo, suppress go-ahead, binary, terminal type and speed, window size, NEW-ENVIRON and OLD-ENVIRON), an optional auto-login username sent as `USER`, and the Telnet special commands (Are You There, Break, Synch, Interrupt Process, and so on) in the terminal's right-click menu. Telnet is not encrypted.
@@ -32,7 +32,7 @@ The UI is Qt Widgets driven from Rust through [cxx-qt](https://github.com/KDAB/c
   - *Terminal > Behaviour*: scrollback, bell (none, system beep, visual flash, or tab highlight and notification), key bindings, word characters for selection, multi-line paste confirmation, trimming pasted newlines, OSC 8 hyperlinks
   - *Terminal > Line discipline*: local echo and local line editing (Auto, Force on, Force off), implicit CR in every LF, implicit LF in every CR
   - *Connection*: connect timeout, keepalive interval and limit, inactivity timeout, TCP_NODELAY, rekey time and data limits (Telnet uses the timeouts, TCP_NODELAY, and sends NOP as its keepalive)
-  - *Telnet*: terminal type, terminal speeds, environment variables, BSD or RFC 1408 OLD-ENVIRON codes, passive or active negotiation, keyboard sending Telnet special commands, Return sending Telnet New Line
+  - *Telnet*: terminal type, terminal speeds, environment variables, BSD or RFC 1408 OLD-ENVIRON codes, passive or active negotiation (active applies to port 23 only; other ports always wait for the server, so you can telnet to plain text services such as HTTP or SMTP), keyboard sending Telnet special commands, Return sending Telnet New Line
   - *SSH*: compression, plus ordered and checkable lists of key exchange, cipher, MAC, and host key algorithms (weak ones are off by default)
   - *SSH > Data*: `$TERM`, environment variables, a remote command to run instead of a shell, channel window and packet size
   - *SSH > TTY modes*: terminal modes sent with the pty request

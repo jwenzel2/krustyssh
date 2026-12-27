@@ -385,7 +385,9 @@ pub fn build_quick_connection_profile(
     overrides: SessionOverrides,
 ) -> Result<(ConnectionProfile, bool), String> {
     let hostname = hostname.trim();
-    let username = username.trim();
+    // Quick Telnet and Serial sessions are plain terminals: any login happens
+    // at the remote prompt, so a username is never sent on the user's behalf.
+    let username = if protocol == Protocol::Ssh { username.trim() } else { "" };
 
     match protocol {
         Protocol::Ssh if hostname.is_empty() || username.is_empty() => {
@@ -439,10 +441,8 @@ pub fn build_quick_connection_profile(
     let display_name = match protocol {
         Protocol::Ssh if port == 22 => format!("{username}@{hostname}"),
         Protocol::Ssh => format!("{username}@{hostname}:{port}"),
-        Protocol::Telnet if username.is_empty() && port == 23 => hostname.to_string(),
-        Protocol::Telnet if username.is_empty() => format!("{hostname}:{port}"),
-        Protocol::Telnet if port == 23 => format!("{username}@{hostname}"),
-        Protocol::Telnet => format!("{username}@{hostname}:{port}"),
+        Protocol::Telnet if port == 23 => hostname.to_string(),
+        Protocol::Telnet => format!("{hostname}:{port}"),
         Protocol::Serial => format!("{} @ {}", serial.line.trim(), serial.speed),
     };
 
@@ -564,6 +564,33 @@ mod tests {
         assert!(!serde_json::to_string(&file_prof)
             .unwrap()
             .contains("private_key_path"));
+
+        // Telnet and Serial never carry a username, even if one is passed in
+        for (protocol, name) in [
+            (Protocol::Telnet, "router:2323"),
+            (Protocol::Serial, "/dev/ttyS0 @ 9600"),
+        ] {
+            let (prof, needs_pass) = build_quick_connection_profile(
+                &state,
+                "router",
+                protocol,
+                2323,
+                "alice",
+                SerialConfig { line: "/dev/ttyS0".into(), speed: 9600, ..Default::default() },
+                false,
+                0,
+                0,
+                false,
+                "",
+                Vec::new(),
+                SessionOverrides::default(),
+            )
+            .unwrap();
+            assert_eq!(prof.username, "");
+            assert_eq!(prof.name, name);
+            assert!(!needs_pass);
+        }
+
         assert!(state.profile_store.lock().unwrap().profiles.is_empty());
         assert!(state.key_store.lock().unwrap().keys.is_empty());
 

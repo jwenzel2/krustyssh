@@ -121,7 +121,15 @@ pub struct Telnet {
     /// Bytes waiting to go to the network.
     out: Vec<u8>,
     ldisc_changed: bool,
+    /// Telnet commands are in use: we opened negotiation or the server sent
+    /// one. Until then the peer may be a plain TCP service such as HTTP.
+    speaking_telnet: bool,
 }
+
+/// The standard Telnet port. As with the traditional telnet command, only
+/// here does the client open negotiation; other ports may be plain text
+/// services, which would take the option bytes as garbage input.
+const TELNET_PORT: u16 = 23;
 
 fn push_escaped(out: &mut Vec<u8>, data: &[u8]) {
     for &b in data {
@@ -146,6 +154,7 @@ impl Telnet {
             sb_buf: Vec::new(),
             out: Vec::new(),
             ldisc_changed: false,
+            speaking_telnet: false,
         }
     }
 
@@ -162,6 +171,7 @@ impl Telnet {
         if self.opts.passive_negotiation {
             return;
         }
+        self.speaking_telnet = true;
         for &opt in INITIAL_WILL {
             self.us.insert(opt, Q::WantYes);
             self.out.extend_from_slice(&[IAC, WILL, opt]);
@@ -239,6 +249,7 @@ impl Telnet {
                     }
                 }
                 Parse::Iac => {
+                    self.speaking_telnet |= c != IAC;
                     self.state = match c {
                         IAC => {
                             term.push(IAC);
@@ -507,8 +518,10 @@ async fn run_session(
     let mut stream = connect_tcp(&profile.hostname, profile.port, &options).await?;
     let _ = event_tx.send(SshEvent::Connected).await;
 
+    let mut telnet_options = options.telnet.clone();
+    telnet_options.passive_negotiation |= profile.port != TELNET_PORT;
     let mut tn = Telnet::new(
-        options.telnet.clone(),
+        telnet_options,
         profile.username.clone(),
         cols.min(u16::MAX as u32) as u16,
         rows.min(u16::MAX as u32) as u16,
@@ -574,7 +587,9 @@ async fn run_session(
                 }
             }
             _ = tokio::time::sleep_until(keepalive_at.unwrap_or(far)), if keepalive_at.is_some() => {
-                tn.special("nop");
+                if tn.speaking_telnet {
+                    tn.special("nop");
+                }
                 keepalive_at = keepalive.map(|d| Instant::now() + d);
             }
             _ = tokio::time::sleep_until(inactivity_at.unwrap_or(far)), if inactivity_at.is_some() => {
@@ -736,13 +751,12 @@ mod tests {
         let recv = || event_rx.recv_blocking().unwrap();
         assert!(matches!(recv(), SshEvent::Connected));
 
-        // The client opens with its WILL/DO requests.
-        let mut buf = [0u8; 21];
-        server.read_exact(&mut buf).unwrap();
-        assert_eq!(&buf[..3], &[IAC, WILL, OPT_NAWS]);
-
-        // Server agrees to echo and suppress go-ahead, then prompts.
+        // Not port 23, so the client waits: the server opens negotiation,
+        // and the first bytes it gets are the replies.
         server.write_all(&[IAC, WILL, OPT_ECHO, IAC, WILL, OPT_SGA]).unwrap();
+        let mut buf = [0u8; 6];
+        server.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [IAC, DO, OPT_ECHO, IAC, DO, OPT_SGA]);
         server.write_all(b"login: ").unwrap();
         let mut got_prompt = false;
         let mut got_ldisc = false;
@@ -767,6 +781,38 @@ mod tests {
 
         drop(server);
         assert!(matches!(recv(), SshEvent::Disconnected(None)));
+    }
+
+    /// Telnetting to a plain text service (HTTP, SMTP, ...) must put nothing
+    /// on the wire but what is typed, keepalives included.
+    #[test]
+    fn plain_text_service_gets_only_typed_bytes() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut profile = ConnectionProfile::new("t".into(), "127.0.0.1".into(), port, String::new());
+        profile.protocol = crate::models::connection::Protocol::Telnet;
+        let mut options = SessionOptions::default();
+        options.connection.keepalive_interval_secs = 1;
+        let (event_tx, event_rx) = async_channel::bounded(16);
+        let cmd_tx = spawn_session(profile, options, 80, 24, event_tx);
+        let (mut server, _) = listener.accept().unwrap();
+        assert!(matches!(event_rx.recv_blocking().unwrap(), SshEvent::Connected));
+        cmd_tx.send_blocking(SshCommand::Resize { cols: 120, rows: 40 }).unwrap();
+
+        // Long enough for a keepalive to come due.
+        std::thread::sleep(Duration::from_millis(1500));
+        let request = b"GET / HTTP/1.0\r\n\r\n";
+        cmd_tx.send_blocking(SshCommand::SendData(b"GET / HTTP/1.0\r\r".to_vec())).unwrap();
+        let mut buf = vec![0u8; request.len()];
+        server.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, request);
+
+        server.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
+        match event_rx.recv_blocking().unwrap() {
+            SshEvent::Data(d) => assert_eq!(d, b"HTTP/1.1 200 OK\r\n"),
+            e => panic!("unexpected {e:?}"),
+        }
     }
 
     #[test]

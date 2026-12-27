@@ -2993,6 +2993,8 @@ private:
         auto *negPassive = new QRadioButton("Passive (wait for the server to start negotiating)");
         auto *negActive = new QRadioButton("Active (start negotiating when connected)");
         nl->addWidget(negPassive);
+        negActive->setToolTip("Applies to port 23. On any other port the client always waits for the "
+                              "server, so plain text services such as HTTP or SMTP can be used.");
         nl->addWidget(negActive);
         f->addRow(negBox);
 
@@ -3470,8 +3472,11 @@ void MainWindow::showConnectionDialog(int editIndex, bool quickConnect)
         const QString key = proto == 1 ? "telnet" : proto == 2 ? "serial" : "ssh";
         const bool ssh = proto == 0, net = proto != 2, serial = proto == 2;
         for (QWidget *w : {(QWidget *)hostLabel, (QWidget *)hostEdit, (QWidget *)portLabel,
-                           (QWidget *)portEdit, (QWidget *)userLabel, (QWidget *)userEdit})
+                           (QWidget *)portEdit})
             w->setVisible(net);
+        // Quick Connect opens Telnet as a plain terminal: no auto-login name.
+        for (QWidget *w : {(QWidget *)userLabel, (QWidget *)userEdit})
+            w->setVisible(ssh || (net && !quickConnect));
         for (QWidget *w : {(QWidget *)serialLineLabel, (QWidget *)serialLine,
                            (QWidget *)serialSpeedLabel, (QWidget *)serialSpeed})
             w->setVisible(serial);
@@ -3538,7 +3543,8 @@ void MainWindow::showConnectionDialog(int editIndex, bool quickConnect)
             if (isSftp && protocol != 0) return;
             int port = portEdit->text().toInt();
             if (port <= 0 || port > 65535) port = protocol == 1 ? 23 : 22;
-            QString user = userEdit->text().trimmed();
+            // The field may still hold a name typed before switching from SSH.
+            QString user = protocol == 0 ? userEdit->text().trimmed() : QString();
             int authMethod = authCombo->currentIndex();
             int keyIndex = keyCombo->currentIndex();
             bool useKeyFile = (keyIndex == fileKeyComboIndex);
@@ -4320,6 +4326,7 @@ void MainWindow::addTerminalTab(const QString &sessionId, const QString &title)
 
     int tabIndex = m_tabWidget->addTab(term, terminalIcon(), title);
     m_tabWidget->setCurrentIndex(tabIndex);
+    term->setFocus(); // so typing goes straight to the session
 
     m_tabSessions[tabIndex] = sessionId;
     m_sessionTabs[sessionId] = tabIndex;
