@@ -9,6 +9,7 @@ The UI is Qt Widgets driven from Rust through [cxx-qt](https://github.com/KDAB/c
 ## Features
 
 - **Saved connections** with name, host, port, username, and authentication by password, public key, or both. Passwords are asked for at connect time and are not saved.
+- **Quick Connect** next to the `+` button for one-off temporary sessions that are not saved. Defaults to SSH with password authentication, and uniquely lets you load an SSH private key directly from a file on disk in addition to selecting keys from the Key Manager.
 - **Tabbed terminals** using QTermWidget, for three connection types chosen in the connection editor (whose fields and option pages change to match):
   - *SSH*, with all the features below
   - *Telnet*, with the options PuTTY negotiates (echo, suppress go-ahead, binary, terminal type and speed, window size, NEW-ENVIRON and OLD-ENVIRON), an optional auto-login username sent as `USER`, and the Telnet special commands (Are You There, Break, Synch, Interrupt Process, and so on) in the terminal's right-click menu. Telnet is not encrypted.

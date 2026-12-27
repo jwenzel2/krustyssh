@@ -109,6 +109,7 @@ pub fn save_connection_profile(
         username: username.to_string(),
         auth_method,
         key_pair_id,
+        private_key_path: None,
         use_cloudflare_tunnel,
         tunnels,
         serial,
@@ -292,4 +293,280 @@ pub fn parse_tunnels_json(json: &str) -> Result<Vec<TunnelConfig>, String> {
         }
     }
     Ok(out)
+}
+
+/// Expand a leading `~` or `~/` using `$HOME`.
+pub fn expand_tilde_path(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+/// Validate a private key file on disk and report whether it requires a passphrase.
+pub fn inspect_private_key_file(raw_path: &str) -> Result<(std::path::PathBuf, bool), String> {
+    if raw_path.trim().is_empty() {
+        return Err("Please select an SSH private key file.".to_string());
+    }
+    let path = expand_tilde_path(raw_path);
+    if !path.exists() {
+        return Err(format!("SSH key file not found: {}", path.display()));
+    }
+    if path.is_dir() {
+        return Err(format!("'{}' is a directory, not a key file.", path.display()));
+    }
+
+    let data = zeroize::Zeroizing::new(
+        std::fs::read_to_string(&path)
+            .map_err(|e| format!("Cannot read SSH key file '{}': {e}", path.display()))?,
+    );
+
+    match russh_keys::decode_secret_key(&data, None) {
+        Ok(_) => Ok((path, false)),
+        Err(russh_keys::Error::KeyIsEncrypted) => Ok((path, true)),
+        Err(e) => {
+            if ssh_key::PrivateKey::from_openssh(&data).is_ok_and(|pk| pk.is_encrypted())
+                || data.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+                || data.contains("Proc-Type: 4,ENCRYPTED")
+                || data.contains("DEK-Info:")
+            {
+                return Ok((path, true));
+            }
+            if ssh_key::PublicKey::from_openssh(data.trim()).is_ok()
+                || russh_keys::parse_public_key_base64(data.trim()).is_ok()
+            {
+                return Err(
+                    "Selected file is an SSH public key. Please select the private key file instead."
+                        .to_string(),
+                );
+            }
+            Err(format!("Invalid or unsupported SSH private key file: {e}"))
+        }
+    }
+}
+
+/// Verify that `passphrase` unlocks the private key at `path`.
+pub fn verify_private_key_passphrase(
+    path: &std::path::Path,
+    passphrase: &str,
+) -> Result<(), String> {
+    let pass_opt = if passphrase.is_empty() {
+        None
+    } else {
+        Some(passphrase)
+    };
+    russh_keys::load_secret_key(path, pass_opt)
+        .map(|_| ())
+        .map_err(|_| "Incorrect key passphrase or unsupported encrypted key format.".to_string())
+}
+
+/// Build an in-memory, unsaved `ConnectionProfile` for Quick Connect and
+/// return `(profile, needs_key_passphrase)`.
+pub fn build_quick_connection_profile(
+    state: &SharedState,
+    hostname: &str,
+    protocol: Protocol,
+    port: u16,
+    username: &str,
+    serial: SerialConfig,
+    use_cloudflare_tunnel: bool,
+    auth_method_index: i32,
+    key_index: i32,
+    use_key_file: bool,
+    key_file_path: &str,
+    tunnels: Vec<TunnelConfig>,
+    overrides: SessionOverrides,
+) -> Result<(ConnectionProfile, bool), String> {
+    let hostname = hostname.trim();
+    let username = username.trim();
+
+    match protocol {
+        Protocol::Ssh if hostname.is_empty() || username.is_empty() => {
+            return Err("Hostname and username are required.".to_string());
+        }
+        Protocol::Telnet if hostname.is_empty() => {
+            return Err("Hostname is required.".to_string());
+        }
+        Protocol::Serial if serial.line.trim().is_empty() => {
+            return Err("Serial line is required.".to_string());
+        }
+        Protocol::Serial if serial.speed == 0 => {
+            return Err("Serial speed must be greater than zero.".to_string());
+        }
+        _ => {}
+    }
+    if protocol != Protocol::Serial && port == 0 {
+        return Err("Port must be between 1 and 65535.".to_string());
+    }
+
+    let auth_method = match auth_method_index {
+        0 => AuthMethod::Password,
+        1 => AuthMethod::PublicKey,
+        2 => AuthMethod::Both,
+        _ => AuthMethod::Password,
+    };
+
+    let mut key_pair_id = None;
+    let mut private_key_path = None;
+    let mut needs_key_passphrase = false;
+
+    if protocol == Protocol::Ssh && matches!(auth_method, AuthMethod::PublicKey | AuthMethod::Both)
+    {
+        if use_key_file {
+            let (resolved, encrypted) = inspect_private_key_file(key_file_path)?;
+            private_key_path = Some(resolved);
+            needs_key_passphrase = encrypted;
+        } else {
+            let (_, key_ids) = build_key_names(state);
+            let idx = key_index as usize;
+            if idx == 0 || idx >= key_ids.len() {
+                return Err("Please select an SSH key or load one from a file.".to_string());
+            }
+            let id = key_ids[idx];
+            key_pair_id = Some(id);
+            let key_store = state.key_store.lock().unwrap();
+            needs_key_passphrase = key_store.get(&id).is_some_and(|k| k.has_passphrase);
+        }
+    }
+
+    let display_name = match protocol {
+        Protocol::Ssh if port == 22 => format!("{username}@{hostname}"),
+        Protocol::Ssh => format!("{username}@{hostname}:{port}"),
+        Protocol::Telnet if username.is_empty() && port == 23 => hostname.to_string(),
+        Protocol::Telnet if username.is_empty() => format!("{hostname}:{port}"),
+        Protocol::Telnet if port == 23 => format!("{username}@{hostname}"),
+        Protocol::Telnet => format!("{username}@{hostname}:{port}"),
+        Protocol::Serial => format!("{} @ {}", serial.line.trim(), serial.speed),
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let profile = ConnectionProfile {
+        id: Uuid::new_v4(),
+        name: display_name,
+        protocol,
+        hostname: hostname.to_string(),
+        port,
+        username: username.to_string(),
+        auth_method,
+        key_pair_id,
+        private_key_path,
+        use_cloudflare_tunnel,
+        tunnels,
+        serial,
+        overrides,
+        created_at: now,
+        updated_at: now,
+    };
+
+    Ok((profile, needs_key_passphrase))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ssh_key::private::{Ed25519Keypair, KeypairData};
+    use ssh_key::{LineEnding, PrivateKey};
+
+    #[test]
+    fn inspect_key_file_detects_plain_encrypted_and_public_keys() {
+        let mut rng = rand::thread_rng();
+        let kp = Ed25519Keypair::random(&mut rng);
+        let priv_key = PrivateKey::new(KeypairData::Ed25519(kp), "test").unwrap();
+        let pub_openssh = priv_key.public_key().to_openssh().unwrap();
+        let plain_pem = priv_key.to_openssh(LineEnding::LF).unwrap();
+        let enc_key = priv_key.encrypt(&mut rng, "hunter2").unwrap();
+        let enc_pem = enc_key.to_openssh(LineEnding::LF).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("krustyssh_key_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain_path = dir.join("id_plain");
+        let enc_path = dir.join("id_enc");
+        let pub_path = dir.join("id_plain.pub");
+        std::fs::write(&plain_path, plain_pem.as_str()).unwrap();
+        std::fs::write(&enc_path, enc_pem.as_str()).unwrap();
+        std::fs::write(&pub_path, &pub_openssh).unwrap();
+
+        let (_, needs_pass) = inspect_private_key_file(plain_path.to_str().unwrap()).unwrap();
+        assert!(!needs_pass);
+
+        let (_, needs_pass_enc) = inspect_private_key_file(enc_path.to_str().unwrap()).unwrap();
+        assert!(needs_pass_enc);
+        assert!(verify_private_key_passphrase(&enc_path, "wrong").is_err());
+        assert!(verify_private_key_passphrase(&enc_path, "hunter2").is_ok());
+
+        let pub_err = inspect_private_key_file(pub_path.to_str().unwrap()).unwrap_err();
+        assert!(pub_err.contains("public key"));
+
+        // Verify Quick Connect profile construction does not persist profiles or keys
+        let state = SharedState {
+            settings: std::sync::Arc::new(std::sync::Mutex::new(crate::config::Settings::default())),
+            profile_store: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::storage::profiles::ProfileStore { profiles: Vec::new() },
+            )),
+            key_store: std::sync::Arc::new(std::sync::Mutex::new(KeyStore { keys: Vec::new() })),
+        };
+
+        // Default SSH + Password
+        let (pw_prof, pw_needs_pass) = build_quick_connection_profile(
+            &state,
+            "example.com",
+            Protocol::Ssh,
+            22,
+            "alice",
+            SerialConfig::default(),
+            false,
+            0,
+            0,
+            false,
+            "",
+            Vec::new(),
+            SessionOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(pw_prof.name, "alice@example.com");
+        assert_eq!(pw_prof.auth_method, AuthMethod::Password);
+        assert!(pw_prof.private_key_path.is_none());
+        assert!(!pw_needs_pass);
+
+        // SSH + PublicKey loaded from file
+        let (file_prof, file_needs_pass) = build_quick_connection_profile(
+            &state,
+            "example.com",
+            Protocol::Ssh,
+            2222,
+            "bob",
+            SerialConfig::default(),
+            false,
+            1,
+            1,
+            true,
+            enc_path.to_str().unwrap(),
+            Vec::new(),
+            SessionOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(file_prof.name, "bob@example.com:2222");
+        assert_eq!(file_prof.auth_method, AuthMethod::PublicKey);
+        assert_eq!(file_prof.private_key_path.as_deref(), Some(enc_path.as_path()));
+        assert!(file_prof.key_pair_id.is_none());
+        assert!(file_needs_pass);
+        assert!(!serde_json::to_string(&file_prof)
+            .unwrap()
+            .contains("private_key_path"));
+        assert!(state.profile_store.lock().unwrap().profiles.is_empty());
+        assert!(state.key_store.lock().unwrap().keys.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -142,6 +142,55 @@ pub mod ffi {
         ) -> QString;
 
         #[qinvokable]
+        fn validate_quick_connection(
+            self: Pin<&mut AppController>,
+            hostname: &QString,
+            protocol: i32,
+            port: i32,
+            username: &QString,
+            serial_json: &QString,
+            use_cloudflare: bool,
+            auth_method: i32,
+            key_index: i32,
+            use_key_file: bool,
+            key_file_path: &QString,
+            tunnels_json: &QString,
+            overrides_json: &QString,
+        ) -> QString;
+
+        #[qinvokable]
+        fn verify_quick_key_passphrase(
+            self: Pin<&mut AppController>,
+            key_index: i32,
+            use_key_file: bool,
+            key_file_path: &QString,
+            passphrase: &QString,
+        ) -> QString;
+
+        #[qinvokable]
+        fn start_quick_session(
+            self: Pin<&mut AppController>,
+            hostname: &QString,
+            protocol: i32,
+            port: i32,
+            username: &QString,
+            serial_json: &QString,
+            use_cloudflare: bool,
+            auth_method: i32,
+            key_index: i32,
+            use_key_file: bool,
+            key_file_path: &QString,
+            tunnels_json: &QString,
+            overrides_json: &QString,
+            is_sftp: bool,
+            password: &QString,
+            key_passphrase: &QString,
+        ) -> QString;
+
+        #[qinvokable]
+        fn get_session_title(self: Pin<&mut AppController>, session_id: &QString) -> QString;
+
+        #[qinvokable]
         fn send_ssh_data(self: Pin<&mut AppController>, session_id: &QString, data: &QString);
 
         #[qinvokable]
@@ -251,6 +300,7 @@ struct SessionState {
     /// Effective options (global defaults + connection overrides).
     options: SessionOptions,
     protocol: Protocol,
+    title: String,
     /// Local echo / line editing between the keyboard and the backend.
     ldisc: Option<Ldisc>,
     /// Locally echoed bytes waiting for the next poll.
@@ -584,43 +634,7 @@ impl ffi::AppController {
                 None => return QString::from("ERROR:Connection not found"),
             }
         };
-        let password_opt = { let p = password.to_string(); if p.is_empty() { None } else { Some(zeroize::Zeroizing::new(p)) } };
-        let key_passphrase_opt = { let p = key_passphrase.to_string(); if p.is_empty() { None } else { Some(zeroize::Zeroizing::new(p)) } };
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let (event_tx, event_rx) = async_channel::bounded(256);
-        let options = SessionOptions::resolve(&state.settings.lock().unwrap().session, &profile.overrides);
-
-        let protocol = profile.protocol;
-        let (tunnels, cmd_tx, auto_ldisc) = match protocol {
-            Protocol::Ssh => (
-                profile.tunnels.clone(),
-                crate::ssh::session::spawn_session(
-                    profile, password_opt, key_passphrase_opt, options.clone(), 80, 24, event_tx,
-                ),
-                (false, false),
-            ),
-            // Telnet starts out echoing and editing locally until the
-            // server negotiates otherwise, as PuTTY does.
-            Protocol::Telnet => (
-                Vec::new(),
-                crate::protocols::telnet::spawn_session(profile, options.clone(), 80, 24, event_tx),
-                (true, true),
-            ),
-            Protocol::Serial => (
-                Vec::new(),
-                crate::protocols::serial::spawn_session(profile, event_tx),
-                (false, false),
-            ),
-        };
-        let ldisc = Ldisc::new(&options.terminal, auto_ldisc.0, auto_ldisc.1);
-
-        self.rust().inner.lock().unwrap().sessions.insert(session_id.clone(), SessionState {
-            cmd_tx, event_rx, pty_master_fd: None, is_sftp: false,
-            sftp_cmd_tx: None, sftp_event_rx: None, host_key_response_tx: None,
-            sftp_conflict_response_tx: None, sftp_control: None, tunnels, options,
-            protocol, ldisc: Some(ldisc), pending_echo: Vec::new(),
-        });
-        QString::from(&session_id[..])
+        self.spawn_profile_terminal_session(&state, profile, password, key_passphrase)
     }
 
     fn start_sftp_session(self: Pin<&mut Self>, conn_index: i32, password: &QString, key_passphrase: &QString) -> QString {
@@ -632,34 +646,121 @@ impl ffi::AppController {
                 None => return QString::from("ERROR:Connection not found"),
             }
         };
-        if profile.protocol != Protocol::Ssh {
-            return QString::from("ERROR:SFTP is only available for SSH connections");
+        self.spawn_profile_sftp_session(&state, profile, password, key_passphrase)
+    }
+
+    fn validate_quick_connection(
+        self: Pin<&mut Self>,
+        hostname: &QString,
+        protocol: i32,
+        port: i32,
+        username: &QString,
+        serial_json: &QString,
+        use_cloudflare: bool,
+        auth_method: i32,
+        key_index: i32,
+        use_key_file: bool,
+        key_file_path: &QString,
+        tunnels_json: &QString,
+        overrides_json: &QString,
+    ) -> QString {
+        let state = with_state!(self, "ERROR:Not initialized");
+        match parse_quick_profile(
+            &state,
+            hostname,
+            protocol,
+            port,
+            username,
+            serial_json,
+            use_cloudflare,
+            auth_method,
+            key_index,
+            use_key_file,
+            key_file_path,
+            tunnels_json,
+            overrides_json,
+        ) {
+            Ok((_, true)) => QString::from("NEEDS_PASSPHRASE"),
+            Ok((_, false)) => QString::from(""),
+            Err(e) => QString::from(&format!("ERROR:{e}")[..]),
         }
-        let password_opt = { let p = password.to_string(); if p.is_empty() { None } else { Some(zeroize::Zeroizing::new(p)) } };
-        let key_passphrase_opt = { let p = key_passphrase.to_string(); if p.is_empty() { None } else { Some(zeroize::Zeroizing::new(p)) } };
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let (event_tx, event_rx) = async_channel::bounded(256);
-        let (sftp_event_tx, sftp_event_rx) = async_channel::bounded(256);
-        let options = SessionOptions::resolve(&state.settings.lock().unwrap().session, &profile.overrides);
+    }
 
-        let sftp_handle = crate::ssh::sftp::spawn_sftp_session(
-            profile,
-            options.clone(),
-            password_opt,
-            key_passphrase_opt,
-            event_tx,
-            sftp_event_tx,
-        );
-        let (dummy_cmd_tx, _) = async_channel::bounded(1);
+    fn verify_quick_key_passphrase(
+        self: Pin<&mut Self>,
+        key_index: i32,
+        use_key_file: bool,
+        key_file_path: &QString,
+        passphrase: &QString,
+    ) -> QString {
+        let state = with_state!(self, "Not initialized");
+        let key_path = if use_key_file {
+            dialogs::expand_tilde_path(&key_file_path.to_string())
+        } else {
+            let (_, key_ids) = dialogs::build_key_names(&state);
+            let idx = key_index as usize;
+            if idx == 0 || idx >= key_ids.len() {
+                return QString::from("No SSH key selected.");
+            }
+            crate::storage::paths::private_key_path(&key_ids[idx])
+        };
+        match dialogs::verify_private_key_passphrase(&key_path, &passphrase.to_string()) {
+            Ok(()) => QString::from(""),
+            Err(e) => QString::from(&e[..]),
+        }
+    }
 
-        self.rust().inner.lock().unwrap().sessions.insert(session_id.clone(), SessionState {
-            cmd_tx: dummy_cmd_tx, event_rx, pty_master_fd: None, is_sftp: true,
-            sftp_cmd_tx: Some(sftp_handle.cmd_tx), sftp_event_rx: Some(sftp_event_rx),
-            host_key_response_tx: None, sftp_conflict_response_tx: None,
-            sftp_control: Some(sftp_handle.control), tunnels: Vec::new(), options,
-            protocol: Protocol::Ssh, ldisc: None, pending_echo: Vec::new(),
-        });
-        QString::from(&session_id[..])
+    fn start_quick_session(
+        self: Pin<&mut Self>,
+        hostname: &QString,
+        protocol: i32,
+        port: i32,
+        username: &QString,
+        serial_json: &QString,
+        use_cloudflare: bool,
+        auth_method: i32,
+        key_index: i32,
+        use_key_file: bool,
+        key_file_path: &QString,
+        tunnels_json: &QString,
+        overrides_json: &QString,
+        is_sftp: bool,
+        password: &QString,
+        key_passphrase: &QString,
+    ) -> QString {
+        let state = with_state!(self, "ERROR:Not initialized");
+        let (profile, _) = match parse_quick_profile(
+            &state,
+            hostname,
+            protocol,
+            port,
+            username,
+            serial_json,
+            use_cloudflare,
+            auth_method,
+            key_index,
+            use_key_file,
+            key_file_path,
+            tunnels_json,
+            overrides_json,
+        ) {
+            Ok(res) => res,
+            Err(e) => return QString::from(&format!("ERROR:{e}")[..]),
+        };
+
+        if is_sftp {
+            self.spawn_profile_sftp_session(&state, profile, password, key_passphrase)
+        } else {
+            self.spawn_profile_terminal_session(&state, profile, password, key_passphrase)
+        }
+    }
+
+    fn get_session_title(self: Pin<&mut Self>, session_id: &QString) -> QString {
+        let i = self.rust().inner.lock().unwrap();
+        i.sessions
+            .get(&session_id.to_string())
+            .map(|s| QString::from(&s.title[..]))
+            .unwrap_or_default()
     }
 
     fn send_ssh_data(self: Pin<&mut Self>, session_id: &QString, data: &QString) {
@@ -1103,4 +1204,202 @@ impl ffi::AppController {
             let _ = session.cmd_tx.try_send(crate::app::SshCommand::Special(name.to_string()));
         }
     }
+}
+
+impl ffi::AppController {
+    fn spawn_profile_terminal_session(
+        self: Pin<&mut Self>,
+        state: &SharedState,
+        profile: crate::models::connection::ConnectionProfile,
+        password: &QString,
+        key_passphrase: &QString,
+    ) -> QString {
+        let password_opt = {
+            let p = password.to_string();
+            if p.is_empty() {
+                None
+            } else {
+                Some(zeroize::Zeroizing::new(p))
+            }
+        };
+        let key_passphrase_opt = {
+            let p = key_passphrase.to_string();
+            if p.is_empty() {
+                None
+            } else {
+                Some(zeroize::Zeroizing::new(p))
+            }
+        };
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let (event_tx, event_rx) = async_channel::bounded(256);
+        let options =
+            SessionOptions::resolve(&state.settings.lock().unwrap().session, &profile.overrides);
+
+        let protocol = profile.protocol;
+        let title = profile.name.clone();
+        let (tunnels, cmd_tx, auto_ldisc) = match protocol {
+            Protocol::Ssh => (
+                profile.tunnels.clone(),
+                crate::ssh::session::spawn_session(
+                    profile,
+                    password_opt,
+                    key_passphrase_opt,
+                    options.clone(),
+                    80,
+                    24,
+                    event_tx,
+                ),
+                (false, false),
+            ),
+            // Telnet starts out echoing and editing locally until the
+            // server negotiates otherwise, as PuTTY does.
+            Protocol::Telnet => (
+                Vec::new(),
+                crate::protocols::telnet::spawn_session(profile, options.clone(), 80, 24, event_tx),
+                (true, true),
+            ),
+            Protocol::Serial => (
+                Vec::new(),
+                crate::protocols::serial::spawn_session(profile, event_tx),
+                (false, false),
+            ),
+        };
+        let ldisc = Ldisc::new(&options.terminal, auto_ldisc.0, auto_ldisc.1);
+
+        self.rust().inner.lock().unwrap().sessions.insert(
+            session_id.clone(),
+            SessionState {
+                cmd_tx,
+                event_rx,
+                pty_master_fd: None,
+                is_sftp: false,
+                sftp_cmd_tx: None,
+                sftp_event_rx: None,
+                host_key_response_tx: None,
+                sftp_conflict_response_tx: None,
+                sftp_control: None,
+                tunnels,
+                options,
+                protocol,
+                title,
+                ldisc: Some(ldisc),
+                pending_echo: Vec::new(),
+            },
+        );
+        QString::from(&session_id[..])
+    }
+
+    fn spawn_profile_sftp_session(
+        self: Pin<&mut Self>,
+        state: &SharedState,
+        profile: crate::models::connection::ConnectionProfile,
+        password: &QString,
+        key_passphrase: &QString,
+    ) -> QString {
+        if profile.protocol != Protocol::Ssh {
+            return QString::from("ERROR:SFTP is only available for SSH connections");
+        }
+        let password_opt = {
+            let p = password.to_string();
+            if p.is_empty() {
+                None
+            } else {
+                Some(zeroize::Zeroizing::new(p))
+            }
+        };
+        let key_passphrase_opt = {
+            let p = key_passphrase.to_string();
+            if p.is_empty() {
+                None
+            } else {
+                Some(zeroize::Zeroizing::new(p))
+            }
+        };
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let (event_tx, event_rx) = async_channel::bounded(256);
+        let (sftp_event_tx, sftp_event_rx) = async_channel::bounded(256);
+        let options =
+            SessionOptions::resolve(&state.settings.lock().unwrap().session, &profile.overrides);
+        let title = format!("SFTP: {}", profile.name);
+
+        let sftp_handle = crate::ssh::sftp::spawn_sftp_session(
+            profile,
+            options.clone(),
+            password_opt,
+            key_passphrase_opt,
+            event_tx,
+            sftp_event_tx,
+        );
+        let (dummy_cmd_tx, _) = async_channel::bounded(1);
+
+        self.rust().inner.lock().unwrap().sessions.insert(
+            session_id.clone(),
+            SessionState {
+                cmd_tx: dummy_cmd_tx,
+                event_rx,
+                pty_master_fd: None,
+                is_sftp: true,
+                sftp_cmd_tx: Some(sftp_handle.cmd_tx),
+                sftp_event_rx: Some(sftp_event_rx),
+                host_key_response_tx: None,
+                sftp_conflict_response_tx: None,
+                sftp_control: Some(sftp_handle.control),
+                tunnels: Vec::new(),
+                options,
+                protocol: Protocol::Ssh,
+                title,
+                ldisc: None,
+                pending_echo: Vec::new(),
+            },
+        );
+        QString::from(&session_id[..])
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_quick_profile(
+    state: &SharedState,
+    hostname: &QString,
+    protocol: i32,
+    port: i32,
+    username: &QString,
+    serial_json: &QString,
+    use_cloudflare: bool,
+    auth_method: i32,
+    key_index: i32,
+    use_key_file: bool,
+    key_file_path: &QString,
+    tunnels_json: &QString,
+    overrides_json: &QString,
+) -> Result<(crate::models::connection::ConnectionProfile, bool), String> {
+    let tunnels = dialogs::parse_tunnels_json(&tunnels_json.to_string())?;
+    let overrides_str = overrides_json.to_string();
+    let overrides: SessionOverrides = if overrides_str.trim().is_empty() {
+        SessionOverrides::default()
+    } else {
+        serde_json::from_str(&overrides_str)
+            .map_err(|e| format!("Invalid connection options: {e}"))?
+    };
+    let serial_str = serial_json.to_string();
+    let serial: SerialConfig = if serial_str.trim().is_empty() {
+        SerialConfig::default()
+    } else {
+        serde_json::from_str(&serial_str).map_err(|e| format!("Invalid serial settings: {e}"))?
+    };
+
+    dialogs::build_quick_connection_profile(
+        state,
+        &hostname.to_string(),
+        Protocol::from_index(protocol),
+        port.clamp(0, 65535) as u16,
+        &username.to_string(),
+        serial,
+        use_cloudflare,
+        auth_method,
+        key_index,
+        use_key_file,
+        &key_file_path.to_string(),
+        tunnels,
+        overrides,
+    )
 }

@@ -167,6 +167,9 @@ pub struct ConnectionProfile {
     pub username: String,
     pub auth_method: AuthMethod,
     pub key_pair_id: Option<Uuid>,
+    /// Ephemeral private key file path used only by Quick Connect (never persisted).
+    #[serde(skip)]
+    pub private_key_path: Option<std::path::PathBuf>,
     #[serde(default)]
     pub use_cloudflare_tunnel: bool,
     pub tunnels: Vec<TunnelConfig>,
@@ -192,6 +195,7 @@ impl ConnectionProfile {
             username,
             auth_method: AuthMethod::Password,
             key_pair_id: None,
+            private_key_path: None,
             use_cloudflare_tunnel: false,
             tunnels: Vec::new(),
             serial: SerialConfig::default(),

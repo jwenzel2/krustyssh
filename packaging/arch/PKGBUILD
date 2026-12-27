@@ -1,6 +1,6 @@
 # Maintainer: Jeremiah Wenzel
 pkgname=krustyssh
-pkgver=4.9.0
+pkgver=5.0.0
 pkgrel=1
 pkgdesc="Qt6-based SSH, Telnet and serial client with tabbed terminals"
 arch=('x86_64')

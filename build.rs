@@ -269,6 +269,7 @@ public:
     bool eventFilter(QObject *obj, QEvent *event) override;
 
 private slots:
+    void onQuickConnect();
     void onAddConnection();
     void onConnectSsh(int index);
     void onConnectSftp(int index);
@@ -289,7 +290,7 @@ private:
     void applyAppFont();
     void refreshConnectionList();
     void showPasswordDialog(int connIndex, bool isSftp);
-    void showConnectionDialog(int editIndex);
+    void showConnectionDialog(int editIndex, bool quickConnect = false);
     void addTerminalTab(const QString &sessionId, const QString &title);
     void addSftpTab(const QString &sessionId, const QString &title);
 
@@ -1889,12 +1890,18 @@ void MainWindow::setupUi()
     auto *headerRow = new QHBoxLayout();
     auto *headerLabel = new QLabel("Connections");
     headerLabel->setStyleSheet("font-size: 18px; font-weight: bold;");
+    auto *quickBtn = new QPushButton("Quick Connect");
+    quickBtn->setMinimumHeight(32);
+    quickBtn->setToolTip("Open a temporary connection without saving it");
+    connect(quickBtn, &QPushButton::clicked, this, &MainWindow::onQuickConnect);
     auto *addBtn = new QPushButton("+");
     addBtn->setFixedSize(32, 32);
+    addBtn->setToolTip("Add Connection");
     addBtn->setProperty("primary", true);
     connect(addBtn, &QPushButton::clicked, this, &MainWindow::onAddConnection);
     headerRow->addWidget(headerLabel);
     headerRow->addStretch();
+    headerRow->addWidget(quickBtn);
     headerRow->addWidget(addBtn);
     sidebarLayout->addLayout(headerRow);
 
@@ -2052,9 +2059,14 @@ void MainWindow::refreshConnectionList()
     }
 }
 
+void MainWindow::onQuickConnect()
+{
+    showConnectionDialog(-1, true);
+}
+
 void MainWindow::onAddConnection()
 {
-    showConnectionDialog(-1);
+    showConnectionDialog(-1, false);
 }
 
 void MainWindow::showPasswordDialog(int connIndex, bool isSftp)
@@ -3074,11 +3086,12 @@ static QJsonObject parseJsonObject(const QString &s)
     return QJsonDocument::fromJson(s.toUtf8()).object();
 }
 
-void MainWindow::showConnectionDialog(int editIndex)
+void MainWindow::showConnectionDialog(int editIndex, bool quickConnect)
 {
-    bool isEdit = (editIndex >= 0);
+    bool isEdit = (!quickConnect && editIndex >= 0);
     auto *dlg = new QDialog(this);
-    dlg->setWindowTitle(isEdit ? "Edit Connection" : "Add Connection");
+    dlg->setWindowTitle(quickConnect ? "Quick Connect"
+                                     : (isEdit ? "Edit Connection" : "Add Connection"));
     dlg->resize(880, 640);
     dlg->setModal(true);
 
@@ -3096,10 +3109,18 @@ void MainWindow::showConnectionDialog(int editIndex)
     auto *form = new QGridLayout(generalPage);
     int row = 0;
 
-    form->addWidget(new QLabel("Connection Name:"), row, 0);
-    auto *nameEdit = new QLineEdit();
-    form->addWidget(nameEdit, row, 1);
-    row++;
+    QLineEdit *nameEdit = nullptr;
+    if (quickConnect) {
+        form->addWidget(
+            noteLabel("Temporary connection — this session and any key file loaded here are not saved."),
+            row, 0, 1, 2);
+        row++;
+    } else {
+        form->addWidget(new QLabel("Connection Name:"), row, 0);
+        nameEdit = new QLineEdit();
+        form->addWidget(nameEdit, row, 1);
+        row++;
+    }
 
     // Connection type, as on PuTTY's Session page. The fields below and the
     // option pages in the tree follow the selection.
@@ -3177,12 +3198,47 @@ void MainWindow::showConnectionDialog(int editIndex)
     authCombo->addItem("Both");
     auto *authLabel = addField("Auth Method:", authCombo);
 
+    QLineEdit *passEdit = nullptr;
+    QLabel *passLabel = nullptr;
+    if (quickConnect) {
+        passEdit = new QLineEdit();
+        passEdit->setEchoMode(QLineEdit::Password);
+        passEdit->setPlaceholderText("Optional here; asked on connect if left blank");
+        passLabel = addField("Password:", passEdit);
+    }
+
     auto *keyCombo = new QComboBox();
     int keyComboCount = m_controller->get_key_combo_count();
     for (int k = 0; k < keyComboCount; ++k) {
         keyCombo->addItem(m_controller->get_key_combo_label(k));
     }
-    auto *keyLabel = addField("SSH Key:", keyCombo);
+    const int fileKeyComboIndex = quickConnect ? keyComboCount : -1;
+    QPushButton *keyBrowseBtn = nullptr;
+    QWidget *keyFieldWidget = keyCombo;
+    QLabel *keyLabel = nullptr;
+    QLineEdit *keyFileEdit = nullptr;
+    QLabel *keyFileLabel = nullptr;
+    if (quickConnect) {
+        // Quick Connect uniquely allows loading an SSH key directly from a file
+        // on disk in addition to selecting from the Key Manager list.
+        keyCombo->addItem("Load from file...");
+        auto *keyRowWidget = new QWidget();
+        auto *keyRowLayout = new QHBoxLayout(keyRowWidget);
+        keyRowLayout->setContentsMargins(0, 0, 0, 0);
+        keyRowLayout->setSpacing(6);
+        keyRowLayout->addWidget(keyCombo, 1);
+        keyBrowseBtn = new QPushButton("Browse...");
+        keyBrowseBtn->setToolTip("Select an SSH private key file for this temporary session");
+        keyRowLayout->addWidget(keyBrowseBtn);
+        keyFieldWidget = keyRowWidget;
+        keyLabel = addField("SSH Key:", keyRowWidget);
+
+        keyFileEdit = new QLineEdit();
+        keyFileEdit->setPlaceholderText("Path to SSH private key (e.g. ~/.ssh/id_ed25519)");
+        keyFileLabel = addField("Key File:", keyFileEdit);
+    } else {
+        keyLabel = addField("SSH Key:", keyCombo);
+    }
 
     auto *cloudflareCheck = new QCheckBox("Use Cloudflare Tunnel");
     form->addWidget(cloudflareCheck, row, 0, 1, 2);
@@ -3337,6 +3393,75 @@ void MainWindow::showConnectionDialog(int editIndex)
     categoryTree->setCurrentItem(categoryTree->topLevelItem(0));
     optionsEditor.load(globalSession);
 
+    auto *buttons = new QDialogButtonBox(
+        quickConnect ? QDialogButtonBox::Cancel
+                     : (QDialogButtonBox::Save | QDialogButtonBox::Cancel));
+    QPushButton *sftpConnectBtn = nullptr;
+    QPushButton *quickConnectBtn = nullptr;
+    if (quickConnect) {
+        sftpConnectBtn = buttons->addButton("Connect SFTP", QDialogButtonBox::ActionRole);
+        sftpConnectBtn->setIcon(sftpIcon());
+        quickConnectBtn = buttons->addButton("Connect", QDialogButtonBox::AcceptRole);
+        quickConnectBtn->setIcon(terminalIcon());
+        quickConnectBtn->setDefault(true);
+    }
+    dlgLayout->addWidget(buttons);
+
+    auto syncQuickAuthWidgets = [=]() {
+        if (!quickConnect) return;
+        bool ssh = protoGroup->checkedId() == 0;
+        int auth = authCombo->currentIndex();
+        bool showPass = ssh && (auth == 0 || auth == 2);
+        passLabel->setVisible(showPass);
+        passEdit->setVisible(showPass);
+
+        bool showKeyFile = ssh && (keyCombo->currentIndex() == fileKeyComboIndex);
+        keyFileLabel->setVisible(showKeyFile);
+        keyFileEdit->setVisible(showKeyFile);
+
+        if (sftpConnectBtn) sftpConnectBtn->setVisible(ssh);
+    };
+
+    if (quickConnect) {
+        auto browseKeyFile = [=]() {
+            QString startDir;
+            QString current = keyFileEdit->text().trimmed();
+            if (!current.isEmpty()) {
+                if (current.startsWith("~/"))
+                    current = QDir::homePath() + current.mid(1);
+                QFileInfo fi(current);
+                if (fi.dir().exists()) startDir = fi.absolutePath();
+            }
+            if (startDir.isEmpty()) {
+                QString sshDir = QDir::homePath() + "/.ssh";
+                startDir = QDir(sshDir).exists() ? sshDir : QDir::homePath();
+            }
+            QString path = QFileDialog::getOpenFileName(dlg, "Select SSH Private Key", startDir);
+            if (!path.isEmpty()) {
+                keyFileEdit->setText(path);
+                {
+                    QSignalBlocker block(keyCombo);
+                    keyCombo->setCurrentIndex(fileKeyComboIndex);
+                }
+                if (authCombo->currentIndex() == 0)
+                    authCombo->setCurrentIndex(1);
+                syncQuickAuthWidgets();
+            }
+        };
+
+        QObject::connect(keyBrowseBtn, &QPushButton::clicked, dlg, browseKeyFile);
+        QObject::connect(authCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                         dlg, [=](int) { syncQuickAuthWidgets(); });
+        QObject::connect(keyCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                         dlg, [=](int idx) {
+            if (idx > 0 && authCombo->currentIndex() == 0)
+                authCombo->setCurrentIndex(1);
+            syncQuickAuthWidgets();
+            if (idx == fileKeyComboIndex && keyFileEdit->text().trimmed().isEmpty())
+                browseKeyFile();
+        });
+    }
+
     // Show only the fields and pages that apply to the selected protocol.
     QMap<int, QStringList> pageProtocols;
     for (const OptionPage &p : optionPages) pageProtocols[pageStack->indexOf(p.widget)] = p.protocols;
@@ -3351,8 +3476,9 @@ void MainWindow::showConnectionDialog(int editIndex)
                            (QWidget *)serialSpeedLabel, (QWidget *)serialSpeed})
             w->setVisible(serial);
         for (QWidget *w : {(QWidget *)authLabel, (QWidget *)authCombo, (QWidget *)keyLabel,
-                           (QWidget *)keyCombo, (QWidget *)cloudflareCheck, (QWidget *)fwdGroup})
+                           keyFieldWidget, (QWidget *)cloudflareCheck, (QWidget *)fwdGroup})
             w->setVisible(ssh);
+        syncQuickAuthWidgets();
         telnetNote->setVisible(proto == 1);
         userLabel->setText(ssh ? "Username:" : "Auto-login username:");
         userEdit->setPlaceholderText(ssh ? QString() : QString("Optional; sent to the server as USER"));
@@ -3383,10 +3509,105 @@ void MainWindow::showConnectionDialog(int editIndex)
         if (on) applyProtocol(id);
     });
 
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
-    dlgLayout->addWidget(buttons);
-    QObject::connect(buttons, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+
+    auto collectDialogPayloads = [=, &optionsEditor](QString &serialJson, QString &tunnelsJson,
+                                                     QString &overridesJson) {
+        QJsonObject serial;
+        serial["line"] = serialLine->currentText().trimmed();
+        serial["speed"] = serialSpeed->currentText().toInt();
+        serial["data_bits"] = dataBits->currentData().toInt();
+        serial["stop_halfbits"] = stopBits->currentData().toInt();
+        serial["parity"] = parity->currentData().toString();
+        serial["flow_control"] = flow->currentData().toString();
+        serialJson = QString::fromUtf8(QJsonDocument(serial).toJson(QJsonDocument::Compact));
+
+        QJsonArray tunnels;
+        for (int r = 0; r < fwdTree->topLevelItemCount(); ++r)
+            tunnels.append(forwardFromRow(fwdTree->topLevelItem(r)));
+        tunnelsJson = QString::fromUtf8(QJsonDocument(tunnels).toJson(QJsonDocument::Compact));
+
+        overridesJson = QString::fromUtf8(
+            QJsonDocument(optionsEditor.overridesJson()).toJson(QJsonDocument::Compact));
+    };
+
+    if (quickConnect) {
+        auto launchQuickSession = [=, &optionsEditor](bool isSftp) {
+            QString host = hostEdit->text().trimmed();
+            int protocol = protoGroup->checkedId();
+            if (isSftp && protocol != 0) return;
+            int port = portEdit->text().toInt();
+            if (port <= 0 || port > 65535) port = protocol == 1 ? 23 : 22;
+            QString user = userEdit->text().trimmed();
+            int authMethod = authCombo->currentIndex();
+            int keyIndex = keyCombo->currentIndex();
+            bool useKeyFile = (keyIndex == fileKeyComboIndex);
+            QString keyFilePath = keyFileEdit->text().trimmed();
+            bool useCloudflare = cloudflareCheck->isChecked();
+
+            QString serialJson, tunnelsJson, overridesJson;
+            collectDialogPayloads(serialJson, tunnelsJson, overridesJson);
+
+            QString check = m_controller->validate_quick_connection(
+                host, protocol, port, user, serialJson, useCloudflare, authMethod,
+                keyIndex, useKeyFile, keyFilePath, tunnelsJson, overridesJson);
+            if (check.startsWith("ERROR:")) {
+                QMessageBox::warning(dlg, "Quick Connect", check.mid(6));
+                return;
+            }
+
+            QString password;
+            if (protocol == 0 && (authMethod == 0 || authMethod == 2)) {
+                password = passEdit->text();
+                if (password.isEmpty()) {
+                    bool ok = false;
+                    password = QInputDialog::getText(dlg, "SSH Password",
+                        "Enter password:", QLineEdit::Password, QString(), &ok);
+                    if (!ok) return;
+                }
+            }
+
+            QString keyPassphrase;
+            if (check == "NEEDS_PASSPHRASE") {
+                bool ok = false;
+                keyPassphrase = QInputDialog::getText(dlg, "Key Passphrase",
+                    "Enter key passphrase:", QLineEdit::Password, QString(), &ok);
+                if (!ok) return;
+                QString verifyErr = m_controller->verify_quick_key_passphrase(
+                    keyIndex, useKeyFile, keyFilePath, keyPassphrase);
+                if (!verifyErr.isEmpty()) {
+                    QMessageBox::warning(dlg, "Key Passphrase", verifyErr);
+                    return;
+                }
+            }
+
+            QString result = m_controller->start_quick_session(
+                host, protocol, port, user, serialJson, useCloudflare, authMethod,
+                keyIndex, useKeyFile, keyFilePath, tunnelsJson, overridesJson,
+                isSftp, password, keyPassphrase);
+            if (result.startsWith("ERROR:")) {
+                QString title = isSftp ? "SFTP Error"
+                    : (protocol == 1 ? "Telnet Error" : protocol == 2 ? "Serial Error" : "SSH Error");
+                QMessageBox::critical(dlg, title, result.mid(6));
+                return;
+            }
+
+            QString tabTitle = m_controller->get_session_title(result);
+            dlg->accept();
+            if (isSftp) {
+                addSftpTab(result, tabTitle);
+            } else {
+                addTerminalTab(result, tabTitle);
+            }
+        };
+
+        QObject::connect(quickConnectBtn, &QPushButton::clicked, dlg,
+                         [launchQuickSession]() { launchQuickSession(false); });
+        QObject::connect(sftpConnectBtn, &QPushButton::clicked, dlg,
+                         [launchQuickSession]() { launchQuickSession(true); });
+    } else {
+        QObject::connect(buttons, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
+    }
 
     // Pre-populate for edit mode
     if (isEdit) {
@@ -3435,8 +3656,11 @@ void MainWindow::showConnectionDialog(int editIndex)
         }
     }
     applyProtocol(protoGroup->checkedId());
+    if (quickConnect) {
+        hostEdit->setFocus();
+    }
 
-    if (dlg->exec() == QDialog::Accepted) {
+    if (dlg->exec() == QDialog::Accepted && !quickConnect) {
         QString name = nameEdit->text().trimmed();
         QString host = hostEdit->text().trimmed();
         int port = portEdit->text().toInt();
@@ -3448,22 +3672,8 @@ void MainWindow::showConnectionDialog(int editIndex)
 
         if (port <= 0 || port > 65535) port = protocol == 1 ? 23 : 22;
 
-        QJsonObject serial;
-        serial["line"] = serialLine->currentText().trimmed();
-        serial["speed"] = serialSpeed->currentText().toInt();
-        serial["data_bits"] = dataBits->currentData().toInt();
-        serial["stop_halfbits"] = stopBits->currentData().toInt();
-        serial["parity"] = parity->currentData().toString();
-        serial["flow_control"] = flow->currentData().toString();
-        QString serialJson = QString::fromUtf8(QJsonDocument(serial).toJson(QJsonDocument::Compact));
-
-        QJsonArray tunnels;
-        for (int r = 0; r < fwdTree->topLevelItemCount(); ++r)
-            tunnels.append(forwardFromRow(fwdTree->topLevelItem(r)));
-        QString tunnelsJson = QString::fromUtf8(QJsonDocument(tunnels).toJson(QJsonDocument::Compact));
-
-        QString overridesJson = QString::fromUtf8(
-            QJsonDocument(optionsEditor.overridesJson()).toJson(QJsonDocument::Compact));
+        QString serialJson, tunnelsJson, overridesJson;
+        collectDialogPayloads(serialJson, tunnelsJson, overridesJson);
 
         QString result = m_controller->save_connection(
             name, host, protocol, port, user, serialJson, useCloudflare, authMethod, keyIndex,
@@ -4266,7 +4476,7 @@ extern "C" int krustyssh_run_qt(int argc, char **argv)
 {
     QApplication app(argc, argv);
     app.setApplicationName("krustyssh");
-    app.setApplicationVersion("4.9.0");
+    app.setApplicationVersion("5.0.0");
     app.setDesktopFileName("krustyssh");
 
     // Application icon — try the XDG icon theme first (populated when the

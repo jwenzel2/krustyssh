@@ -140,10 +140,7 @@ pub async fn establish_session(
                 .map_err(|e| AppError::Auth(e.to_string()))?
         }
         AuthMethod::PublicKey => {
-            let key_id = profile
-                .key_pair_id
-                .ok_or_else(|| AppError::Auth("No key pair selected".into()))?;
-            let key_path = paths::private_key_path(&key_id);
+            let key_path = resolve_profile_key_path(profile)?;
             let key_pass = key_passphrase.map(|s| s.as_str());
             let key_pair = russh_keys::load_secret_key(&key_path, key_pass)
                 .map_err(|e| AppError::Auth(e.to_string()))?;
@@ -153,10 +150,7 @@ pub async fn establish_session(
                 .map_err(|e| AppError::Auth(e.to_string()))?
         }
         AuthMethod::Both => {
-            let key_id = profile
-                .key_pair_id
-                .ok_or_else(|| AppError::Auth("No key pair selected".into()))?;
-            let key_path = paths::private_key_path(&key_id);
+            let key_path = resolve_profile_key_path(profile)?;
             let key_pass = key_passphrase.map(|s| s.as_str());
             let key_pair = russh_keys::load_secret_key(&key_path, key_pass)
                 .map_err(|e| AppError::Auth(e.to_string()))?;
@@ -187,6 +181,16 @@ pub async fn establish_session(
         handle: session,
         cloudflared,
     })
+}
+
+fn resolve_profile_key_path(profile: &ConnectionProfile) -> Result<PathBuf, AppError> {
+    if let Some(ref path) = profile.private_key_path {
+        return Ok(path.clone());
+    }
+    let key_id = profile
+        .key_pair_id
+        .ok_or_else(|| AppError::Auth("No key pair selected".into()))?;
+    Ok(paths::private_key_path(&key_id))
 }
 
 /// Spawn an SSH session task.  Returns the command sender for controlling the session.
